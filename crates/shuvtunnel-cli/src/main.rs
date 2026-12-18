@@ -4,6 +4,7 @@ compile_error!("shuvtunnel-cli currently supports Unix platforms only");
 mod config;
 mod control;
 mod daemon;
+mod private;
 mod service;
 
 use std::io::{IsTerminal, Write};
@@ -35,6 +36,11 @@ struct Cli {
     #[arg(long, global = true, env = "SHUVTUNNEL_API", hide = true)]
     api: Option<String>,
 
+    /// PEM file of extra CA certificates to trust for shuv.zip, for
+    /// TLS-inspecting proxies. The OS trust store is already used.
+    #[arg(long, global = true, env = "SHUVTUNNEL_CA_CERT", value_name = "PATH")]
+    ca_cert: Option<std::path::PathBuf>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -63,9 +69,27 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum RouteCommand {
-    /// Add or replace a route and bring the tunnel up. Use `@` for the tunnel
-    /// hostname itself; the target is a port or host:port.
-    Add { name: String, target: String },
+    /// Add a route and bring the tunnel up. The target is a port or host:port.
+    /// Without --name the route gets a random 16-character name, so its URL
+    /// can't be guessed; adding the same target again keeps that route.
+    /// Adding an existing route again with different options (or, with
+    /// --name, a different target) updates it.
+    Add {
+        /// The local service: a port (3000) or host:port (127.0.0.1:3000).
+        target: String,
+        /// Name the route yourself instead (one lowercase DNS label), or `@` for
+        /// the tunnel hostname itself. Readable names are guessable.
+        #[arg(long)]
+        name: Option<String>,
+        /// Send a PROXY protocol header (v1 text or v2 binary) with the
+        /// visitor's address before each connection's data. Only enable it if
+        /// the target expects one: it rejects or misreads connections otherwise.
+        #[arg(long, value_name = "v1|v2", value_parser = config::parse_proxy_protocol)]
+        proxy_protocol: Option<shuvtunnel::ProxyProtocol>,
+        /// Old form: `route add <name> <target>`.
+        #[arg(hide = true)]
+        legacy_target: Option<String>,
+    },
     /// Remove a route.
     Remove { name: String },
     /// List routes.
@@ -95,21 +119,40 @@ async fn run(cli: Cli) -> Result<()> {
     if !names::is_valid_profile(&cli.profile) {
         bail!("profile names must contain only lowercase letters, numbers, and hyphens");
     }
-    let api = cli.api.as_deref();
+    private::tighten(&cli.profile);
+    let ca_cert = cli
+        .ca_cert
+        .as_deref()
+        .map(|path| {
+            shuvtunnel::tls::read_ca_certificates(path)?;
+            std::path::absolute(path).context("resolving --ca-cert")
+        })
+        .transpose()?;
+    // Global options the background service is started with.
+    let mut service_args = Vec::new();
+    if let Some(api) = &cli.api {
+        service_args.extend(["--api".to_owned(), api.clone()]);
+    }
+    if let Some(ca_cert) = &ca_cert {
+        service_args.extend(["--ca-cert".to_owned(), ca_cert.display().to_string()]);
+    }
     let client = Client::new(ClientOptions {
-        api: api
+        api: cli
+            .api
+            .as_deref()
             .map(|api| api.parse().context("invalid --api URL"))
             .transpose()?,
         storage: None,
+        ca_cert,
     });
     let profile = cli.profile.as_str();
 
     match cli.command {
         Commands::Up => {
-            let hostname = up(&client, profile, api).await?;
+            let hostname = up(&client, profile, &service_args).await?;
             println!("Connected https://{hostname}");
             if config::load(profile)?.routes.is_empty() {
-                println!("Add a route with: shuvtunnel route add <name> <port>");
+                println!("Add a route with: shuvtunnel route add <port>");
             }
             Ok(())
         }
@@ -122,7 +165,7 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Status => status(&client, profile).await,
-        Commands::Route(command) => route(&client, profile, command, api).await,
+        Commands::Route(command) => route(&client, profile, command, &service_args).await,
         Commands::Serve => daemon::serve(client, profile.to_owned()).await,
         Commands::Delete { yes } => {
             if !yes {
@@ -137,12 +180,12 @@ async fn run(cli: Cli) -> Result<()> {
 }
 
 /// Ensures the profile has a tunnel and the service is running. Returns the hostname.
-async fn up(client: &Client, profile: &str, api: Option<&str>) -> Result<String> {
+async fn up(client: &Client, profile: &str, service_args: &[String]) -> Result<String> {
     let identity = match client.get(profile)? {
         Some(identity) => identity,
         None => create(client, profile).await?,
     };
-    service::up(profile, api).await?;
+    service::up(profile, service_args).await?;
     Ok(identity.hostname)
 }
 
@@ -210,7 +253,7 @@ fn print_routes(profile: &str, hostname: Option<&str>) -> Result<()> {
         println!("No routes configured.");
         return Ok(());
     }
-    let display: Vec<(String, &String)> = routes
+    let display: Vec<(String, &shuvtunnel::Route)> = routes
         .iter()
         .map(|(name, target)| {
             let public = match hostname {
@@ -265,7 +308,7 @@ async fn route(
     client: &Client,
     profile: &str,
     command: RouteCommand,
-    api: Option<&str>,
+    service_args: &[String],
 ) -> Result<()> {
     let hostname = client.get(profile)?.map(|identity| identity.hostname);
     let public = |name: &str| match &hostname {
@@ -273,14 +316,42 @@ async fn route(
         None => name.to_owned(),
     };
     match command {
-        RouteCommand::Add { name, target } => {
-            let target = config::normalize_target(&target);
-            config::validate(&name, &target)?;
+        RouteCommand::Add {
+            target,
+            name,
+            proxy_protocol,
+            legacy_target,
+        } => {
+            let (name, target) = match legacy_target {
+                Some(legacy) => {
+                    if name.is_some() {
+                        anyhow::bail!(
+                            "give the route name either with --name or before the target, not both"
+                        );
+                    }
+                    eprintln!(
+                        "note: `route add <name> <target>` is now `route add <target> --name <name>`"
+                    );
+                    (Some(target), legacy)
+                }
+                None => (name, target),
+            };
+            let route = shuvtunnel::Route::new(config::normalize_target(&target))
+                .with_proxy_protocol(proxy_protocol);
             let mut config = config::load(profile)?;
-            config.routes.insert(name.clone(), target.clone());
-            config::save(profile, &config)?;
-            let hostname = up(client, profile, api).await?;
-            println!("Added route {name} → {target}");
+            let (name, change) = config::choose_route(&config.routes, &route, name.as_deref())?;
+            if change != config::Change::Unchanged {
+                config.routes.insert(name.clone(), route.clone());
+                config::save(profile, &config)?;
+            }
+            let hostname = up(client, profile, service_args).await?;
+            match change {
+                config::Change::Added => println!("Added route {name} → {route}"),
+                config::Change::Unchanged => println!("Route {name} → {route} already exists"),
+                config::Change::Updated(previous) => {
+                    println!("Updated route {name} → {route} (was {previous})");
+                }
+            }
             println!("https://{}", config::public_hostname(&name, &hostname));
         }
         RouteCommand::Remove { name } => {

@@ -6,6 +6,8 @@ export interface ShuvTunnelProfileOptions {
 }
 
 export type ShuvTunnelProvisionStage =
+  /** `ensure` found a stored tunnel and is checking its certificate with the server. */
+  | "checking-certificate"
   | "creating-tunnel"
   | "generating-key"
   | "generating-csr"
@@ -15,8 +17,34 @@ export type ShuvTunnelProvisionStage =
   | "saving-identity"
   | "ready";
 
-/** Route name (`@` for the tunnel hostname, or a subdomain label) to `host:port`. */
-export type ShuvTunnelRoutes = Readonly<Record<string, string>>;
+/** PROXY protocol version a route sends to its target before any payload. */
+export type ShuvTunnelProxyProtocol = "v1" | "v2";
+
+/** A route target with options. */
+export interface ShuvTunnelRoute {
+  /** `host:port` of the local service. */
+  readonly target: string;
+  /**
+   * Writes a PROXY protocol header carrying the visitor's address to the
+   * target before each connection's data. Only enable it for targets that
+   * expect one.
+   */
+  readonly proxyProtocol?: ShuvTunnelProxyProtocol;
+}
+
+/**
+ * Route name (`@` for the tunnel hostname, or a subdomain label) to its
+ * `host:port` target, or to a target with options.
+ */
+export type ShuvTunnelRoutes = Readonly<Record<string, string | ShuvTunnelRoute>>;
+
+/** Called with each step of creating a tunnel or getting its certificate. */
+export interface ShuvTunnelProgressOptions {
+  readonly onProgress?: (stage: ShuvTunnelProvisionStage) => void;
+}
+
+/** Public URL of each route: `https://<route>.<hostname>`, or `https://<hostname>` for `@`. */
+export type ShuvTunnelUrls = Readonly<Record<string, string>>;
 
 export interface ShuvTunnelIdentity {
   readonly id: string;
@@ -46,6 +74,11 @@ export type ShuvTunnelClientEvent =
   | { readonly type: "connected"; readonly session: string; readonly routes: ReadonlyArray<string> }
   | { readonly type: "disconnected"; readonly reason: string }
   | { readonly type: "reconnecting"; readonly attempt: number; readonly delayMs: number }
+  /**
+   * Another bridge holds a route (`attach_error` `route_conflict`). `routes`
+   * are the ones this attach claimed: the server does not say which is held.
+   */
+  | { readonly type: "route-conflict"; readonly routes: ReadonlyArray<string> }
   | { readonly type: "connection-opened"; readonly conn: number; readonly route: string; readonly peer: string }
   | { readonly type: "connection-closed"; readonly conn: number; readonly route: string; readonly error?: string }
   | { readonly type: "certificate-renewed"; readonly expiry: string }
@@ -64,12 +97,28 @@ export interface ShuvTunnelStatus {
 
 export interface ShuvTunnelConnectOptions extends ShuvTunnelProfileOptions {
   readonly routes: ShuvTunnelRoutes;
+  /**
+   * What to do when another bridge holds a route. `"retry"` (the default)
+   * retries with backoff, taking the route over once the other bridge goes
+   * away. `"fail"` stops the tunnel: `connect` fails with code
+   * `route_conflict`, or `closed` does if the conflict happens on a later
+   * attach. Both emit `route-conflict` first.
+   */
+  readonly onRouteConflict?: "retry" | "fail";
+  /**
+   * Called with every event as it happens, including those before `connect`
+   * completes (such as `route-conflict` while it retries), which `events`
+   * cannot deliver yet.
+   */
+  readonly onEvent?: (event: ShuvTunnelClientEvent) => void;
 }
 
 export interface ShuvTunnelConnection {
   readonly tunnel: ShuvTunnelIdentity;
   readonly events: Stream.Stream<ShuvTunnelClientEvent>;
   readonly status: Effect.Effect<ShuvTunnelStatus>;
+  /** The public URL of each current route; follows `setRoutes`. */
+  readonly urls: Effect.Effect<ShuvTunnelUrls>;
   readonly setRoutes: (routes: ShuvTunnelRoutes) => Effect.Effect<void, ShuvTunnelError>;
   /** Completes when the tunnel stops after a fatal error or is closed. */
   readonly closed: Effect.Effect<void, ShuvTunnelError>;
@@ -99,7 +148,7 @@ export interface ShuvTunnelEffectClient {
       },
     ) => Effect.Effect<ShuvTunnelIdentity, ShuvTunnelError>;
     readonly ensure: (
-      options?: ShuvTunnelProfileOptions,
+      options?: ShuvTunnelProfileOptions & ShuvTunnelProgressOptions,
     ) => Effect.Effect<ShuvTunnelIdentity, ShuvTunnelError>;
     readonly remove: (
       options?: ShuvTunnelProfileOptions,
@@ -107,7 +156,8 @@ export interface ShuvTunnelEffectClient {
     /**
      * Starts forwarding routes for the profile's tunnel, creating it if
      * needed. Succeeds once the bridge first attaches and keeps reconnecting
-     * until the scope closes.
+     * until the scope closes. Interrupting it while it attaches stops the
+     * tunnel and any certificate work it started.
      */
     readonly connect: (
       options: ShuvTunnelConnectOptions,
