@@ -218,8 +218,10 @@ impl Acme {
         csr_pem: &str,
         on_challenge: impl AsyncFnOnce(Challenge) -> Result<()>,
     ) -> Result<Issued> {
-        let (Some(kid), Some(hmac)) = (&self.config.eab_kid, &self.config.eab_hmac_key) else {
-            bail!("ACME_EAB_KID and ACME_EAB_HMAC_KEY are required");
+        let eab = match (&self.config.eab_kid, &self.config.eab_hmac_key) {
+            (Some(kid), Some(hmac)) => Some((kid.as_str(), hmac.as_str())),
+            (None, None) if !requires_eab(&self.config.directory) => None,
+            _ => bail!("ACME_EAB_KID and ACME_EAB_HMAC_KEY are required"),
         };
         let Some(dns) = &self.dns else {
             bail!("CLOUDFLARE_ZONE_ID and CLOUDFLARE_API_TOKEN are required");
@@ -251,12 +253,14 @@ impl Acme {
             kid: self.account.lock().await.clone(),
         };
         if session.kid.is_none() {
-            let binding = external_account_binding(&key, kid, hmac, &directory.new_account)?;
-            let payload = json!({
+            let mut payload = json!({
                 "contact": [format!("mailto:{}", self.config.email)],
                 "termsOfServiceAgreed": true,
-                "externalAccountBinding": binding,
             });
+            if let Some((kid, hmac)) = eab {
+                let binding = external_account_binding(&key, kid, hmac, &directory.new_account)?;
+                payload["externalAccountBinding"] = binding;
+            }
             let response = session.post(&directory.new_account, Some(&payload)).await?;
             let location = header(&response.headers, LOCATION)
                 .ok_or_else(|| anyhow!("ACME account has no location URL"))?;
@@ -789,6 +793,19 @@ fn key_from_pair(pair: EcdsaKeyPair) -> Key {
         jwk: json!({ "crv": "P-256", "kty": "EC", "x": x, "y": y }),
         thumbprint,
     }
+}
+
+/// ZeroSSL requires External Account Binding; other ACME CAs (Let's Encrypt, Pebble) can omit it.
+pub fn requires_eab(directory_url: &str) -> bool {
+    url::Url::parse(directory_url)
+        .ok()
+        .and_then(|url| {
+            url.host_str().map(|host| {
+                host.eq_ignore_ascii_case("acme.zerossl.com")
+                    || host.to_ascii_lowercase().ends_with(".zerossl.com")
+            })
+        })
+        .unwrap_or(false)
 }
 
 /// The EAB JWS: the account's public JWK, MACed with the HMAC key the CA issued for `kid`.

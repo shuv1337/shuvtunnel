@@ -16,7 +16,7 @@ use crate::clock::Clock;
 use crate::cluster::{self, Cluster};
 use crate::config::{Config, DnsKind, HttpMode, IssuerKind};
 use crate::dns::DnsProvider;
-use crate::http::{self, App, Stats};
+use crate::http::{self, App, ListenerRole, Stats};
 use crate::issuer::{Issuer, LocalCa};
 use crate::jobs::{self, Jobs, ServerCertificates};
 use crate::net::{self, AcceptErrors};
@@ -110,6 +110,7 @@ impl Server {
             analytics,
         );
         service.set_timeouts(config.timeouts());
+        service.set_require_lease(config.require_lease);
         service.set_limits(Arc::new(crate::limits::Limits::from_config(
             &config,
             store.clone(),
@@ -279,6 +280,7 @@ impl Server {
         tasks.push(tokio::spawn(self.jobs.clone().run()));
         tasks.push(tokio::spawn(jobs::run_alarms(service.clone())));
         tasks.push(tokio::spawn(jobs::run_sweeper(service.clone())));
+        tasks.push(tokio::spawn(jobs::run_lease_sweeper(service.clone())));
         tasks.push(tokio::spawn(crate::metrics::run_monitor(
             service.store.clone(),
             service.clock.clone(),
@@ -289,11 +291,31 @@ impl Server {
         Ok(tasks)
     }
 
+    /// The role of the primary `TLS_LISTEN` (and `HTTP_LISTEN` in `Serve` mode): `PublicBridgeOnly` when
+    /// `TAILSCALE_TLS_LISTEN` is configured, `Unified` otherwise.
+    pub fn public_listener_role(&self) -> ListenerRole {
+        if self.config.tailscale_tls_listen.is_some() {
+            ListenerRole::PublicBridgeOnly
+        } else {
+            ListenerRole::Unified
+        }
+    }
+
     /// Accepts public TLS connections until the listener fails.
     pub async fn serve_tls(self: Arc<Self>, listener: TcpListener) -> Result<()> {
+        let role = self.public_listener_role();
+        self.serve_tls_with_role(listener, role).await
+    }
+
+    /// Accepts TLS connections for a specific [`ListenerRole`] until the listener fails.
+    pub async fn serve_tls_with_role(
+        self: Arc<Self>,
+        listener: TcpListener,
+        role: ListenerRole,
+    ) -> Result<()> {
         let acceptor = tls::acceptor(self.resolver.clone());
         let limit = max_connections();
-        info!(limit, "public connection limit");
+        info!(limit, ?role, "TLS connection limit");
         let slots = Arc::new(Semaphore::new(limit));
         let mut errors = AcceptErrors::new("accept failed");
         loop {
@@ -315,7 +337,7 @@ impl Server {
             let acceptor = acceptor.clone();
             tokio::spawn(async move {
                 let _slot = slot;
-                server.connection(stream, peer, acceptor).await;
+                server.connection(stream, peer, acceptor, role).await;
             });
         }
     }
@@ -325,6 +347,7 @@ impl Server {
         stream: TcpStream,
         peer: SocketAddr,
         acceptor: tokio_rustls::TlsAcceptor,
+        role: ListenerRole,
     ) {
         let accepted = match relay::accept(stream, peer, self.config.proxy_protocol).await {
             Ok(accepted) => accepted,
@@ -335,7 +358,7 @@ impl Server {
             }
         };
         let domain = &self.app.service.domain;
-        if accepted.sni == *domain {
+        if accepted.sni.eq_ignore_ascii_case(domain) {
             let Ok(Ok(slot)) =
                 tokio::time::timeout(HANDSHAKE_QUEUE_TIMEOUT, self.handshakes.acquire()).await
             else {
@@ -371,7 +394,22 @@ impl Server {
                 }
             };
             crate::metrics::api_handshake("ok");
-            Box::pin(http::serve_connection(self.app.clone(), tls, accepted.peer)).await;
+            Box::pin(http::serve_connection_with_role(
+                self.app.clone(),
+                tls,
+                accepted.peer,
+                role,
+            ))
+            .await;
+            return;
+        }
+        if role == ListenerRole::PublicBridgeOnly {
+            crate::metrics::visitor("rejected_public_listener");
+            debug!(
+                sni = %accepted.sni,
+                %peer,
+                "visitor SNI rejected on public bridge-only listener"
+            );
             return;
         }
         http::count(&self.app.stats.tunnel_connections);
@@ -456,9 +494,12 @@ impl Server {
             let app = self.app.clone();
             let domain = self.config.domain.clone();
             let mode = self.config.http_mode;
+            let role = self.public_listener_role();
             tokio::spawn(async move {
                 match mode {
-                    HttpMode::Serve => http::serve_connection(app, stream, peer).await,
+                    HttpMode::Serve => {
+                        http::serve_connection_with_role(app, stream, peer, role).await
+                    }
                     HttpMode::Redirect => http::serve_redirect(domain, stream).await,
                 }
             });
@@ -467,9 +508,36 @@ impl Server {
 
     /// Binds the listeners, runs until SIGTERM or Ctrl-C, then tells bridges to reconnect.
     pub async fn run(self) -> Result<()> {
+        if let Some(ts_addr) = self.config.tailscale_tls_listen {
+            anyhow::ensure!(
+                ts_addr != self.config.tls_listen,
+                "TAILSCALE_TLS_LISTEN ({ts_addr}) must differ from TLS_LISTEN ({})",
+                self.config.tls_listen
+            );
+        }
+        let public_role = self.public_listener_role();
         let tls_listener = net::listen(self.config.tls_listen)
             .with_context(|| format!("binding {}", self.config.tls_listen))?;
-        info!(address = %self.config.tls_listen, domain = %self.config.domain, "listening for TLS");
+        info!(
+            address = %self.config.tls_listen,
+            domain = %self.config.domain,
+            role = ?public_role,
+            "listening for TLS"
+        );
+        let tailscale_listener = match self.config.tailscale_tls_listen {
+            Some(address) => {
+                let listener = net::listen(address)
+                    .with_context(|| format!("binding TAILSCALE_TLS_LISTEN {address}"))?;
+                info!(
+                    %address,
+                    domain = %self.config.domain,
+                    role = ?ListenerRole::TailscaleOperator,
+                    "listening for Tailscale operator TLS"
+                );
+                Some(listener)
+            }
+            None => None,
+        };
         let http_listener = match self.config.http_listen.as_str() {
             "" | "off" => None,
             address => {
@@ -491,7 +559,18 @@ impl Server {
         let server = Arc::new(self);
         let service = server.app.service.clone();
         let self_jobs = server.jobs.clone();
-        let tls = tokio::spawn(server.clone().serve_tls(tls_listener));
+        let tls = tokio::spawn(
+            server
+                .clone()
+                .serve_tls_with_role(tls_listener, public_role),
+        );
+        let tailscale_tls = tailscale_listener.map(|listener| {
+            tokio::spawn(
+                server
+                    .clone()
+                    .serve_tls_with_role(listener, ListenerRole::TailscaleOperator),
+            )
+        });
         let http = http_listener.map(|listener| tokio::spawn(server.clone().serve_http(listener)));
         let internal =
             internal_listener.map(|listener| tokio::spawn(server.clone().serve_internal(listener)));
@@ -521,6 +600,9 @@ impl Server {
             () = shutdown_signal() => info!("second shutdown signal; not waiting for the drain"),
         }
         tls.abort();
+        if let Some(tailscale_tls) = tailscale_tls {
+            tailscale_tls.abort();
+        }
         if let Some(http) = http {
             http.abort();
         }

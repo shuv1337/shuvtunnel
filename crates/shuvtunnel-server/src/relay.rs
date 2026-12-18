@@ -246,9 +246,10 @@ pub async fn route_tunnel(service: &Service, accepted: Accepted, origin: Origin<
         abort.clone(),
         &activity,
     );
-    let idle = tokio::select! {
-        _ = async { tokio::join!(upload, download) } => false,
-        () = activity.expired(service.timeouts()) => true,
+    let (idle, bridge_cancelled) = tokio::select! {
+        _ = async { tokio::join!(upload, download) } => (false, false),
+        () = bridge.cancel.cancelled() => (false, true),
+        () = activity.expired(service.timeouts()) => (true, false),
     };
     if idle {
         // Quiet for too long, or half-closed and the other side never ended: the visitor or the target is gone
@@ -264,7 +265,10 @@ pub async fn route_tunnel(service: &Service, accepted: Accepted, origin: Origin<
         finish.finish(Outcome::ClientError, true);
         debug!(tunnel = %tunnel_id, conn, "idle tunnel connection closed");
     }
-    if idle || *abort.borrow_and_update() {
+    if bridge_cancelled {
+        finish.finish(Outcome::BridgeDisconnected, true);
+    }
+    if idle || bridge_cancelled || *abort.borrow_and_update() {
         // Aborted: drop the socket with a reset rather than a clean close.
         let _ = stream.set_zero_linger();
     }

@@ -414,6 +414,7 @@ pub fn rejected_outcome(tunnel_exists: bool, outcome: &str) -> &'static str {
     match (tunnel_exists, outcome) {
         (false, _) => "rejected_unknown_tunnel",
         (_, "certificate_not_ready") => "rejected_cert_not_ready",
+        (_, "lease_expired") => "rejected_lease_expired",
         (_, "unknown_route") => "rejected_unknown_route",
         (_, "too_many_connections") => "rejected_too_many_connections",
         _ => "rejected_no_bridge",

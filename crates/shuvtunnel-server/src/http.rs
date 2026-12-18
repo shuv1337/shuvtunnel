@@ -22,9 +22,24 @@ use tracing::debug;
 
 use crate::analytics;
 use crate::crypto::{hash_token, slug, token};
-use crate::service::{Bind, CertificateLookup, Lookup, Service};
+use crate::service::{Auth, Bind, CertificateLookup, Lookup, Service};
 use crate::website::{Resolved, Website};
 use crate::websocket;
+
+/// Security role of a bound listener socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ListenerRole {
+    /// Single-listener mode (`TAILSCALE_TLS_LISTEN` unset): serves visitor SNIs, public tunnel API, `/api/admin/*`,
+    /// and the website.
+    #[default]
+    Unified,
+    /// Public listener when `TAILSCALE_TLS_LISTEN` is configured: only accepts `SNI == <domain>`, `GET /health`,
+    /// and `GET /api/tunnel/<id>/connect` WebSocket bridge upgrades.
+    PublicBridgeOnly,
+    /// Tailscale operator listener (`TAILSCALE_TLS_LISTEN`): serves visitor SNIs and `SNI == <domain>`
+    /// control-plane routes, requiring `ADMIN_TOKEN` (when configured) on `/api/tunnel*` as well as `/api/admin/*`.
+    TailscaleOperator,
+}
 
 /// Responses are whole, except the admin export, which streams ([`streamed`]).
 pub type Body = UnsyncBoxBody<Bytes, BoxError>;
@@ -305,7 +320,26 @@ async fn payload(request: Request<Incoming>) -> Result<Value, Response<Body>> {
 
 impl App {
     pub async fn handle(self: Arc<Self>, request: Request<Incoming>) -> Response<Body> {
+        self.handle_with_role(request, ListenerRole::Unified).await
+    }
+
+    pub async fn handle_with_role(
+        self: Arc<Self>,
+        request: Request<Incoming>,
+        role: ListenerRole,
+    ) -> Response<Body> {
         let path = request.uri().path().to_owned();
+        if role == ListenerRole::PublicBridgeOnly {
+            if path == "/health" && request.method() == Method::GET {
+                return json_response(StatusCode::OK, &json!({ "ok": true }));
+            }
+            if let Some(id) = connect_path(&path)
+                && request.method() == Method::GET
+            {
+                return self.upgrade(percent_decode(id), request).await;
+            }
+            return response(StatusCode::FORBIDDEN);
+        }
         if path == "/health" {
             return json_response(StatusCode::OK, &json!({ "ok": true }));
         }
@@ -335,7 +369,7 @@ impl App {
             return admin.clone().handle(self.clone(), rest, body).await;
         }
         if path.starts_with("/api/") || path == "/openapi.json" {
-            return self.api(request).await;
+            return self.api(request, role).await;
         }
         self.static_file(&request)
     }
@@ -391,7 +425,7 @@ impl App {
         }
     }
 
-    async fn api(&self, request: Request<Incoming>) -> Response<Body> {
+    async fn api(&self, request: Request<Incoming>, role: ListenerRole) -> Response<Body> {
         let path = request.uri().path().to_owned();
         if path == "/openapi.json" {
             return if matches!(*request.method(), Method::GET | Method::HEAD) {
@@ -414,11 +448,30 @@ impl App {
         let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
         let method = request.method().clone();
         let get = method == Method::GET || method == Method::HEAD;
+
+        let admin_authed = if role == ListenerRole::TailscaleOperator
+            && segments.starts_with(&["api", "tunnel"])
+            && let Some(admin) = &self.admin
+        {
+            let token = bearer(request.headers());
+            if !admin.authorized(&token) {
+                return unauthorized();
+            }
+            true
+        } else {
+            false
+        };
+
         match segments.as_slice() {
             ["api", "tunnel"] if method == Method::POST => self.create(request).await,
             ["api", "tunnel", id] if get => {
                 let token = bearer(request.headers());
-                match self.service.info(id, &token).await {
+                let auth = if admin_authed {
+                    Auth::Admin
+                } else {
+                    Auth::TunnelToken(&token)
+                };
+                match self.service.info_with_auth(id, auth).await {
                     Ok(Lookup::Ok(view)) => json_response(StatusCode::OK, &view),
                     Ok(Lookup::Unauthorized) => unauthorized(),
                     Ok(Lookup::NotFound) => tunnel_not_found(id),
@@ -427,20 +480,33 @@ impl App {
             }
             ["api", "tunnel", id] if method == Method::DELETE => {
                 let token = bearer(request.headers());
-                match self.service.remove(id, &token).await {
+                let auth = if admin_authed {
+                    Auth::Admin
+                } else {
+                    Auth::TunnelToken(&token)
+                };
+                match self.service.remove_with_auth(id, auth).await {
                     Ok(Lookup::Ok(())) => response(StatusCode::NO_CONTENT),
                     Ok(Lookup::Unauthorized) => unauthorized(),
                     Ok(Lookup::NotFound) => tunnel_not_found(id),
                     Err(error) => unavailable(error),
                 }
             }
-            ["api", "tunnel", id, "certificate"] if method == Method::POST => {
+            ["api", "tunnel", id, "certificate"]
+                if method == Method::POST
+                    || (role == ListenerRole::TailscaleOperator && method == Method::PUT) =>
+            {
                 let id = (*id).to_owned();
-                self.bind(id, request).await
+                self.bind(id, request, admin_authed).await
             }
             ["api", "tunnel", id, "certificate"] if get => {
                 let token = bearer(request.headers());
-                match self.service.certificate(id, &token).await {
+                let auth = if admin_authed {
+                    Auth::Admin
+                } else {
+                    Auth::TunnelToken(&token)
+                };
+                match self.service.certificate_with_auth(id, auth).await {
                     Ok(CertificateLookup::Ok(info)) => json_response(StatusCode::OK, &info),
                     Ok(CertificateLookup::Unauthorized) => unauthorized(),
                     Ok(CertificateLookup::NoCertificate) => ordered(
@@ -539,7 +605,12 @@ impl App {
         }
     }
 
-    async fn bind(&self, id: String, request: Request<Incoming>) -> Response<Body> {
+    async fn bind(
+        &self,
+        id: String,
+        request: Request<Incoming>,
+        admin_authed: bool,
+    ) -> Response<Body> {
         let token = bearer(request.headers());
         let body = match payload(request).await {
             Ok(body) => body,
@@ -548,7 +619,16 @@ impl App {
         let Some(csr) = body.get("csr").and_then(Value::as_str) else {
             return response(StatusCode::BAD_REQUEST);
         };
-        match self.service.bind_certificate(&id, &token, csr).await {
+        let auth = if admin_authed {
+            Auth::Admin
+        } else {
+            Auth::TunnelToken(&token)
+        };
+        match self
+            .service
+            .bind_certificate_with_auth(&id, auth, csr)
+            .await
+        {
             Ok(Bind::Ok(info)) => json_response(StatusCode::ACCEPTED, &info),
             Ok(Bind::Unauthorized) => unauthorized(),
             Ok(Bind::NotFound) => tunnel_not_found(&id),
@@ -669,6 +749,18 @@ pub async fn serve_connection<I>(app: Arc<App>, io: I, source: std::net::SocketA
 where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    serve_connection_with_role(app, io, source, ListenerRole::Unified).await;
+}
+
+/// Serves HTTP/1.1 and HTTP/2 on one connection with a listener security role.
+pub async fn serve_connection_with_role<I>(
+    app: Arc<App>,
+    io: I,
+    source: std::net::SocketAddr,
+    role: ListenerRole,
+) where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let _tracked = app.shutdown.connections.token();
     // A connection accepted while draining is only asked to close at the end: closing it before its first request
     // would drop that request.
@@ -684,7 +776,7 @@ where
         async move {
             let http1 = request.version() < hyper::Version::HTTP_2;
             let draining = app.shutdown.draining.clone();
-            let mut response = Box::pin(app.handle(request)).await;
+            let mut response = Box::pin(app.handle_with_role(request, role)).await;
             // While draining, an HTTP/1.1 connection serves one request; an upgrade keeps its own header.
             if http1
                 && draining.is_cancelled()

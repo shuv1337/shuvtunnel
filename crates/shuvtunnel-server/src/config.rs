@@ -11,9 +11,17 @@ pub struct Config {
     #[arg(long, env = "SHUVTUNNEL_DOMAIN", default_value = "shuv.zip")]
     pub domain: String,
 
-    /// Public TLS: SNI routing for tunnels, and the API and website for the domain.
+    /// Public TLS: SNI routing for tunnels, and the API and website for the domain (or public bridge-only when
+    /// `TAILSCALE_TLS_LISTEN` is configured).
     #[arg(long, env = "TLS_LISTEN", default_value = "0.0.0.0:8443")]
     pub tls_listen: SocketAddr,
+
+    /// Optional Tailscale/operator TLS listener (`<tailscale-ip>:443`). When configured, `TLS_LISTEN` only
+    /// accepts `SNI == <domain>` with `GET /health` and `GET /api/tunnel/<id>/connect` WebSocket bridge
+    /// upgrades, while this listener serves visitor blind-TLS SNI passthrough (`*.<domain>`) and
+    /// `ADMIN_TOKEN`-gated control-plane routes.
+    #[arg(long, env = "TAILSCALE_TLS_LISTEN")]
+    pub tailscale_tls_listen: Option<SocketAddr>,
 
     /// Plain HTTP: health checks and redirects to HTTPS (or the whole app with `--http-mode serve`). `off`
     /// disables it.
@@ -144,9 +152,15 @@ pub struct Config {
     #[arg(long, env = "ANALYTICS_TOKEN", hide_env_values = true)]
     pub analytics_token: Option<String>,
 
-    /// Bearer secret for this server's /api/admin/*; the endpoints are off without it.
+    /// Bearer secret for this server's /api/admin/* (and operator control-plane routes on `TAILSCALE_TLS_LISTEN`);
+    /// the admin endpoints are off without it.
     #[arg(long, env = "ADMIN_TOKEN", hide_env_values = true)]
     pub admin_token: Option<String>,
+
+    /// Require an active unexpired lease (`POST /api/admin/tunnel/<id>/lease`) on every tunnel before bridges
+    /// may attach or visitors may route.
+    #[arg(long, env = "REQUIRE_LEASE", default_value_t = false)]
+    pub require_lease: bool,
 
     /// Running as one of many machines: the internal listener for forwarded visitors and control between
     /// machines, e.g. `[::]:9000` (bound to `FLY_PRIVATE_IP` on Fly, so only the private network reaches it).

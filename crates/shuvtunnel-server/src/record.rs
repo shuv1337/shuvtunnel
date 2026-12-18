@@ -36,6 +36,16 @@ pub struct StoredTunnel {
     /// A renewal issuing alongside the current certificate, which keeps serving until it completes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renewal: Option<Renewal>,
+    /// Whether this tunnel requires an active unexpired lease before bridges may attach or visitors may route.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lease_required: bool,
+    /// When the current lease expires in Unix milliseconds (`Clock::now_ms`), or `Some(0)` after revocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at: Option<u64>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +76,15 @@ impl StoredTunnel {
         self.certificate_identifiers
             .clone()
             .unwrap_or_else(|| vec![self.hostname.clone()])
+    }
+
+    /// Whether the tunnel has an active lease (or needs none under `global_require_lease`) at `now_ms`.
+    pub fn lease_active(&self, global_require_lease: bool, now_ms: u64) -> bool {
+        let lease_needed = global_require_lease || self.lease_required;
+        !lease_needed
+            || self
+                .lease_expires_at
+                .is_some_and(|expires_at| expires_at > now_ms)
     }
 }
 
@@ -105,6 +124,28 @@ mod tests {
         let record: StoredTunnel = serde_json::from_value(exported.clone()).unwrap();
         assert_eq!(record.ready_expiry(), Some("2026-12-30T00:00:00.000Z"));
         assert_eq!(record.renewal.as_ref().unwrap().certificate_id, "cert_2");
+        assert!(!record.lease_required);
+        assert_eq!(record.lease_expires_at, None);
+        assert!(record.lease_active(false, 1_800_000_000_000));
+        assert!(!record.lease_active(true, 1_800_000_000_000));
         assert_eq!(serde_json::to_value(&record).unwrap(), exported);
+
+        let mut leased = record.clone();
+        leased.lease_required = true;
+        leased.lease_expires_at = Some(1_800_000_030_000);
+        assert!(leased.lease_active(false, 1_800_000_029_999));
+        assert!(!leased.lease_active(false, 1_800_000_030_000));
+        assert!(!leased.lease_active(true, 1_800_000_030_001));
+        let serialized = serde_json::to_value(&leased).unwrap();
+        assert_eq!(serialized["leaseRequired"], true);
+        assert_eq!(serialized["leaseExpiresAt"], 1_800_000_030_000u64);
+        let roundtrip: StoredTunnel = serde_json::from_value(serialized).unwrap();
+        assert!(roundtrip.lease_required);
+        assert_eq!(roundtrip.lease_expires_at, Some(1_800_000_030_000));
+
+        let mut revoked = roundtrip;
+        revoked.lease_expires_at = Some(0);
+        assert!(!revoked.lease_active(false, 0));
+        assert!(!revoked.lease_active(true, 0));
     }
 }

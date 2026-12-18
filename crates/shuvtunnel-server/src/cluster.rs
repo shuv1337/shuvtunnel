@@ -345,6 +345,10 @@ async fn run_notices(
                 let service = service.clone();
                 tokio::spawn(async move { service.expire(&tunnel).await });
             }
+            Notice::Event(Event::LeaseChanged { tunnel }) => {
+                let service = service.clone();
+                tokio::spawn(async move { service.refresh_and_enforce_lease(&tunnel).await });
+            }
             Notice::Event(Event::TunnelDeleted { tunnel }) => {
                 let service = service.clone();
                 tokio::spawn(async move {

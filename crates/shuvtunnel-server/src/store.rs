@@ -1854,6 +1854,8 @@ mod tests {
             certificate_started_at: None,
             last_connected_at: None,
             renewal: None,
+            lease_required: false,
+            lease_expires_at: None,
         }
     }
 

@@ -691,6 +691,8 @@ async fn issues_through_transient_ca_and_dns_failures() {
         certificate_started_at: Some(shuvtunnel_server::clock::iso(now - 60_000)),
         last_connected_at: None,
         renewal: None,
+        lease_required: false,
+        lease_expires_at: None,
     };
     store.put_tunnel(&stuck, now - 60_000).await.unwrap();
     let job = Job {
@@ -1225,4 +1227,94 @@ async fn one_machine_sweeps_and_spares_running_issuance() {
     );
     a.stop().await;
     b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn issues_without_eab_on_non_zerossl_and_requires_eab_on_zerossl() {
+    shuvtunnel_server::install_crypto_provider();
+    assert!(shuvtunnel_server::acme::requires_eab(
+        "https://acme.zerossl.com/v2/DV90"
+    ));
+    assert!(!shuvtunnel_server::acme::requires_eab(
+        "https://acme-v02.api.letsencrypt.org/directory"
+    ));
+
+    let (fake, _state) = fake(Faults::default()).await;
+    let http = reqwest::Client::new();
+    let dns = DnsProvider::Cloudflare {
+        http: http.clone(),
+        api: format!("http://{fake}/cf"),
+        zone_id: "zone".into(),
+        token: "token".into(),
+    };
+    let eab_less = Acme::new(
+        AcmeConfig {
+            directory: format!("http://{fake}/directory"),
+            email: "acme@shuvtunnel.test".into(),
+            eab_kid: None,
+            eab_hmac_key: None,
+            account_key_jwk: Some(shuvtunnel_server::acme::generate_account_jwk().unwrap()),
+            dns_propagation_timeout: Duration::ZERO,
+            authorization_poll: Duration::from_millis(2),
+            order_poll: Duration::from_millis(2),
+        },
+        http.clone(),
+        Some(dns.clone()),
+    );
+    let (identifiers, csr_pem) = order("noeab0000000");
+    let issued = eab_less
+        .issue(&identifiers, &csr_pem, async |_| Ok(()))
+        .await
+        .unwrap();
+    assert!(issued.certificate.contains("BEGIN CERTIFICATE"));
+
+    // ZeroSSL still requires EAB credentials before making network calls.
+    let zerossl_missing_eab = Acme::new(
+        AcmeConfig {
+            directory: "https://acme.zerossl.com/v2/DV90".into(),
+            email: "acme@shuvtunnel.test".into(),
+            eab_kid: None,
+            eab_hmac_key: None,
+            account_key_jwk: None,
+            dns_propagation_timeout: Duration::ZERO,
+            authorization_poll: Duration::from_millis(2),
+            order_poll: Duration::from_millis(2),
+        },
+        http.clone(),
+        Some(dns.clone()),
+    );
+    let err = zerossl_missing_eab
+        .issue(&identifiers, &csr_pem, async |_| Ok(()))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("ACME_EAB_KID and ACME_EAB_HMAC_KEY are required"),
+        "{err}"
+    );
+
+    // Partial EAB (only KID set) is rejected on any CA.
+    let partial_eab = Acme::new(
+        AcmeConfig {
+            directory: format!("http://{fake}/directory"),
+            email: "acme@shuvtunnel.test".into(),
+            eab_kid: Some("kid-only".into()),
+            eab_hmac_key: None,
+            account_key_jwk: None,
+            dns_propagation_timeout: Duration::ZERO,
+            authorization_poll: Duration::from_millis(2),
+            order_poll: Duration::from_millis(2),
+        },
+        http,
+        Some(dns),
+    );
+    let err = partial_eab
+        .issue(&identifiers, &csr_pem, async |_| Ok(()))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("ACME_EAB_KID and ACME_EAB_HMAC_KEY are required"),
+        "{err}"
+    );
 }

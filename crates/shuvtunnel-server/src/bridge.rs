@@ -227,9 +227,19 @@ async fn write<W>(
             _ = cancel.cancelled() => None,
         };
         let Some(message) = message else {
-            // The session is over and the server sent no close: close the WebSocket, then the stream.
+            let close_frame = match rx.try_recv() {
+                Ok(Outbound::Close(code, reason)) => Some((code, reason)),
+                _ => None,
+            };
+            // The session is over: flush any immediate close frame, then close the stream.
             let _ = tokio::time::timeout(Duration::from_secs(1), async {
-                writer.close(None).await?;
+                writer
+                    .close(
+                        close_frame
+                            .as_ref()
+                            .map(|(code, reason)| (*code, reason.as_str())),
+                    )
+                    .await?;
                 writer.shutdown().await
             })
             .await;

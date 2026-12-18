@@ -128,6 +128,10 @@ pub enum Event {
     CertificateChanged {
         tunnel: String,
     },
+    /// Lease issued or revoked (token rotated / TTL updated).
+    LeaseChanged {
+        tunnel: String,
+    },
     /// Its bridges close everywhere.
     TunnelDeleted {
         tunnel: String,

@@ -1630,7 +1630,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
- "toml",
  "tracing",
  "webpki-root-certs",
 ]

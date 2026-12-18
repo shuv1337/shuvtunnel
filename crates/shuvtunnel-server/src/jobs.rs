@@ -697,6 +697,8 @@ pub async fn run_alarms(service: Service) {
     }
 }
 
+pub const LEASE_SWEEP_INTERVAL: Duration = Duration::from_secs(2);
+
 pub async fn run_sweeper(service: Service) {
     let mut interval = tokio::time::interval(Duration::from_millis(
         shuvtunnel::protocol::bridge::HEARTBEAT_MS,
@@ -705,6 +707,18 @@ pub async fn run_sweeper(service: Service) {
         interval.tick().await;
         if let Err(error) = service.sweep().await {
             error!(%error, "bridge sweep failed");
+        }
+    }
+}
+
+/// Periodically disconnects attached bridges whose lease has expired, severing already-open visitor streams
+/// without waiting for client heartbeats or new requests.
+pub async fn run_lease_sweeper(service: Service) {
+    let mut interval = tokio::time::interval(LEASE_SWEEP_INTERVAL);
+    loop {
+        interval.tick().await;
+        if let Err(error) = service.sweep_expired_leases().await {
+            error!(%error, "lease sweep failed");
         }
     }
 }

@@ -113,6 +113,8 @@ pub struct Inner {
     timeouts: std::sync::OnceLock<crate::net::Timeouts>,
     /// Set once the server is shutting down: bridges that arrive are told to reconnect elsewhere.
     draining: AtomicBool,
+    /// When true, every tunnel requires an active unexpired lease to attach or route (`--require-lease`).
+    require_lease: AtomicBool,
     /// Attach bookkeeping writing to the database at once.
     bookkeeping: Arc<Semaphore>,
     bridge_limits: std::sync::OnceLock<BridgeLimits>,
@@ -277,6 +279,13 @@ impl Bridge {
         });
     }
 
+    /// Immediately queues a close frame and cancels the bridge session without waiting for client close ack.
+    pub fn disconnect_now(&self, code: u16, reason: &str) {
+        self.state.lock().expect("bridge lock").server_close = Some(code);
+        let _ = self.tx.try_send(Outbound::Close(code, reason.into()));
+        self.cancel.cancel();
+    }
+
     /// Ends every public connection on this bridge.
     pub fn finish_channels(&self, outcome: Outcome) {
         let channels: Vec<ChannelHandle> = self
@@ -382,6 +391,45 @@ impl Finish {
     }
 }
 
+/// How a caller authenticated to a tunnel management route.
+#[derive(Debug, Clone, Copy)]
+pub enum Auth<'a> {
+    /// Authenticated with the tunnel's own bearer token.
+    TunnelToken(&'a str),
+    /// Already authenticated at the HTTP layer with `ADMIN_TOKEN` (e.g. `TailscaleOperator` listener).
+    Admin,
+}
+
+impl Auth<'_> {
+    fn matches(self, record: &StoredTunnel) -> bool {
+        match self {
+            Self::TunnelToken(token) => token_matches(token, &record.token_hash),
+            Self::Admin => true,
+        }
+    }
+}
+
+/// Response payload of `POST /api/admin/tunnel/<id>/lease`.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaseGrant {
+    pub id: String,
+    pub hostname: String,
+    pub token: String,
+    pub lease_expires_at: u64,
+    pub certificate_ready: bool,
+    pub certificate: Option<CertificateInfo>,
+}
+
+/// Response payload of `POST /api/admin/tunnel/<id>/revoke`.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevokeResult {
+    pub id: String,
+    pub revoked: bool,
+    pub disconnected_bridges: usize,
+}
+
 pub enum Lookup<T> {
     Ok(T),
     NotFound,
@@ -464,6 +512,7 @@ impl Service {
             generation: AtomicU64::new(0),
             timeouts: std::sync::OnceLock::new(),
             draining: AtomicBool::new(false),
+            require_lease: AtomicBool::new(false),
             bookkeeping: Arc::new(Semaphore::new(BOOKKEEPING_WRITES)),
             bridge_limits: std::sync::OnceLock::new(),
             buffer: std::sync::OnceLock::new(),
@@ -472,6 +521,14 @@ impl Service {
 
     pub fn set_timeouts(&self, timeouts: crate::net::Timeouts) {
         let _ = self.timeouts.set(timeouts);
+    }
+
+    pub fn set_require_lease(&self, require_lease: bool) {
+        self.require_lease.store(require_lease, Ordering::SeqCst);
+    }
+
+    pub fn require_lease(&self) -> bool {
+        self.require_lease.load(Ordering::SeqCst)
     }
 
     /// Must be called before the first bridge registers.
@@ -841,6 +898,8 @@ impl Service {
             certificate_started_at: None,
             last_connected_at: None,
             renewal: None,
+            lease_required: false,
+            lease_expires_at: None,
         };
         self.save(&mut state, record.clone()).await?;
         self.announce(crate::mesh::Event::TunnelCreated { tunnel: id.into() });
@@ -850,12 +909,16 @@ impl Service {
     }
 
     pub async fn info(&self, id: &str, token: &str) -> Result<Lookup<TunnelView>> {
+        self.info_with_auth(id, Auth::TunnelToken(token)).await
+    }
+
+    pub async fn info_with_auth(&self, id: &str, auth: Auth<'_>) -> Result<Lookup<TunnelView>> {
         let entry = self.entry(id);
         let state = self.lock_fresh(&entry).await?;
         let Some(record) = state.record() else {
             return Ok(Lookup::NotFound);
         };
-        if !token_matches(token, &record.token_hash) {
+        if !auth.matches(record) {
             return Ok(Lookup::Unauthorized);
         }
         let mut view = self.view(&state, record);
@@ -870,12 +933,21 @@ impl Service {
     }
 
     pub async fn certificate(&self, id: &str, token: &str) -> Result<CertificateLookup> {
+        self.certificate_with_auth(id, Auth::TunnelToken(token))
+            .await
+    }
+
+    pub async fn certificate_with_auth(
+        &self,
+        id: &str,
+        auth: Auth<'_>,
+    ) -> Result<CertificateLookup> {
         let entry = self.entry(id);
         let state = self.lock_fresh(&entry).await?;
         let Some(record) = state.record() else {
             return Ok(CertificateLookup::NotFound);
         };
-        if !token_matches(token, &record.token_hash) {
+        if !auth.matches(record) {
             return Ok(CertificateLookup::Unauthorized);
         }
         Ok(match &record.certificate {
@@ -885,12 +957,22 @@ impl Service {
     }
 
     pub async fn bind_certificate(&self, id: &str, token: &str, csr: &str) -> Result<Bind> {
+        self.bind_certificate_with_auth(id, Auth::TunnelToken(token), csr)
+            .await
+    }
+
+    pub async fn bind_certificate_with_auth(
+        &self,
+        id: &str,
+        auth: Auth<'_>,
+        csr: &str,
+    ) -> Result<Bind> {
         let entry = self.entry(id);
         let mut state = self.lock_fresh(&entry).await?;
         let Some(record) = state.record().cloned() else {
             return Ok(Bind::NotFound);
         };
-        if !token_matches(token, &record.token_hash) {
+        if !auth.matches(&record) {
             return Ok(Bind::Unauthorized);
         }
         let Some(request) = crate::csr::parse(csr) else {
@@ -978,12 +1060,16 @@ impl Service {
     }
 
     pub async fn remove(&self, id: &str, token: &str) -> Result<Lookup<()>> {
+        self.remove_with_auth(id, Auth::TunnelToken(token)).await
+    }
+
+    pub async fn remove_with_auth(&self, id: &str, auth: Auth<'_>) -> Result<Lookup<()>> {
         let entry = self.entry(id);
         let mut state = self.lock_fresh(&entry).await?;
         let Some(record) = state.record().cloned() else {
             return Ok(Lookup::NotFound);
         };
-        if !token_matches(token, &record.token_hash) {
+        if !auth.matches(&record) {
             return Ok(Lookup::Unauthorized);
         }
         for bridge in &state.bridges {
@@ -1006,6 +1092,62 @@ impl Service {
             json!({ "tunnel_id": record.id, "age_ms": age }),
         );
         Ok(Lookup::Ok(()))
+    }
+
+    /// Atomically rotates the tunnel's attach token, activates a lease for `ttl_ms`, closes any stale attached
+    /// bridges on the entry, persists to `Store`, and returns the fresh token + current certificate info.
+    pub async fn lease_tunnel(&self, id: &str, ttl_ms: u64) -> Result<Option<LeaseGrant>> {
+        let entry = self.entry(id);
+        let mut state = self.lock_fresh(&entry).await?;
+        let Some(record) = state.record().cloned() else {
+            return Ok(None);
+        };
+        let fresh_token = crate::crypto::token();
+        let now = self.now();
+        let lease_expires_at = now.saturating_add(ttl_ms);
+        let updated = StoredTunnel {
+            token_hash: crate::crypto::hash_token(&fresh_token),
+            lease_required: true,
+            lease_expires_at: Some(lease_expires_at),
+            ..record
+        };
+        self.save(&mut state, updated.clone()).await?;
+        self.disconnect_entry_bridges(&mut state, 1008, "lease rotated");
+        self.announce(crate::mesh::Event::LeaseChanged { tunnel: id.into() });
+        Ok(Some(LeaseGrant {
+            id: updated.id.clone(),
+            hostname: updated.hostname.clone(),
+            token: fresh_token,
+            lease_expires_at,
+            certificate_ready: updated.certificate_ready(),
+            certificate: updated.certificate,
+        }))
+    }
+
+    /// Revokes the tunnel's lease (`lease_required = true`, `lease_expires_at = Some(0)`), rotates `token_hash`
+    /// to a fresh unreturned hash, persists to `Store`, and immediately disconnects all active bridges and open
+    /// visitor channels.
+    pub async fn revoke_lease(&self, id: &str) -> Result<Option<RevokeResult>> {
+        let entry = self.entry(id);
+        let mut state = self.lock_fresh(&entry).await?;
+        let Some(record) = state.record().cloned() else {
+            return Ok(None);
+        };
+        let unreturned_hash = crate::crypto::hash_token(&crate::crypto::token());
+        let updated = StoredTunnel {
+            token_hash: unreturned_hash,
+            lease_required: true,
+            lease_expires_at: Some(0),
+            ..record
+        };
+        self.save(&mut state, updated).await?;
+        let disconnected_bridges = self.disconnect_entry_bridges(&mut state, 1008, "lease revoked");
+        self.announce(crate::mesh::Event::LeaseChanged { tunnel: id.into() });
+        Ok(Some(RevokeResult {
+            id: id.into(),
+            revoked: true,
+            disconnected_bridges,
+        }))
     }
 
     // --- Certificates --------------------------------------------------------------------------------------
@@ -1566,6 +1708,9 @@ impl Service {
         if !token_matches(token, &record.token_hash) {
             return Ok(Attach::Error("bad_token", "bad token"));
         }
+        if !record.lease_active(self.require_lease(), self.now()) {
+            return Ok(Attach::Error("bad_token", "lease expired"));
+        }
         if !record.certificate_ready() {
             return Ok(Attach::Error("cert_not_ready", "certificate not ready"));
         }
@@ -1784,8 +1929,63 @@ impl Service {
     ///
     /// Neither this nor a closing bridge writes the record: its stored `state` is informational (the API computes
     /// it from live bridges), so it is set online with `lastConnectedAt` and left as it is when bridges go.
+    /// Immediately disconnects every bridge on `state` and aborts all open visitor channels.
+    fn disconnect_entry_bridges(&self, state: &mut EntryState, code: u16, reason: &str) -> usize {
+        let id = state.record.as_ref().map(|record| record.id.clone());
+        let bridges = std::mem::take(&mut state.bridges);
+        let count = bridges.len();
+        for bridge in bridges {
+            let snapshot = {
+                let mut bridge_state = bridge.state.lock().expect("bridge lock");
+                let was_attached = bridge_state.attached && !bridge_state.detached;
+                bridge_state.detached = true;
+                bridge_state.server_close = Some(code);
+                was_attached.then(|| bridge_state.clone())
+            };
+            bridge.finish_channels(Outcome::BridgeDisconnected);
+            bridge.disconnect_now(code, reason);
+            if let Some(snapshot) = snapshot {
+                crate::metrics::bridge_detach("server_close");
+                if let Some(id) = &id {
+                    self.publish_disconnected(id, &snapshot, code, false);
+                    if let Some(cluster) = self.cluster() {
+                        cluster.mesh.detached(id, bridge.id);
+                    }
+                }
+            }
+        }
+        count
+    }
+
+    /// Reloads a tunnel after another machine announced a lease change and enforces its lease immediately.
+    pub async fn refresh_and_enforce_lease(&self, id: &str) {
+        let entry = self.tunnels.lock().expect("tunnels lock").get(id).cloned();
+        let Some(entry) = entry else {
+            return;
+        };
+        let mut state = entry.state.lock().await;
+        state.stale = true;
+        if state.bridges.is_empty() {
+            return;
+        }
+        let mut state = self.refresh(&entry, state).await;
+        let expired = state
+            .record()
+            .is_none_or(|record| !record.lease_active(self.require_lease(), self.now()));
+        if expired {
+            self.disconnect_entry_bridges(&mut state, 1008, "lease expired");
+        }
+    }
+
     fn retire_stale(&self, state: &mut EntryState) {
         let now = self.now();
+        if state
+            .record()
+            .is_some_and(|record| !record.lease_active(self.require_lease(), now))
+        {
+            self.disconnect_entry_bridges(state, 1008, "lease expired");
+            return;
+        }
         let id = state.record.as_ref().map(|record| record.id.clone());
         for bridge in state.bridges.clone() {
             if !bridge.is_attached() {
@@ -1825,6 +2025,26 @@ impl Service {
         Ok(())
     }
 
+    /// Disconnects bridges whose tunnel lease has expired so open streams drop on TTL expiry without waiting for
+    /// client traffic.
+    pub async fn sweep_expired_leases(&self) -> Result<()> {
+        let require_lease = self.require_lease();
+        let now = self.now();
+        for entry in self.entries() {
+            let mut state = entry.state.lock().await;
+            if state.bridges.is_empty() {
+                continue;
+            }
+            if state
+                .record()
+                .is_some_and(|record| !record.lease_active(require_lease, now))
+            {
+                self.disconnect_entry_bridges(&mut state, 1008, "lease expired");
+            }
+        }
+        Ok(())
+    }
+
     /// Picks the bridge for a public connection and registers the connection on it.
     pub async fn route(&self, id: &str, sni: &str) -> Result<Route> {
         let entry = self.entry(id);
@@ -1841,8 +2061,11 @@ impl Service {
             sni.strip_suffix(&format!(".{}", record.hostname))
                 .map(str::to_owned)
         };
+        let now = self.now();
         self.retire_stale(&mut state);
-        let outcome = if !record.certificate_ready() {
+        let outcome = if !record.lease_active(self.require_lease(), now) {
+            "lease_expired"
+        } else if !record.certificate_ready() {
             "certificate_not_ready"
         } else {
             match &route {
@@ -2127,6 +2350,8 @@ mod tests {
                 certificate_started_at: None,
                 last_connected_at: last_connected.map(iso),
                 renewal: None,
+                lease_required: false,
+                lease_expires_at: None,
             };
             self.service.store.put_tunnel(&record, T0).await.unwrap();
             record

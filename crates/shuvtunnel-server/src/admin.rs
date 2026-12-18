@@ -4,6 +4,10 @@
 //!   not have written itself (`migration::check`)
 //! - `POST /api/admin/export`: every record, in the same format, streamed a page at a time
 //! - `POST /api/admin/stats`: tunnel, alarm and job counts, this machine's counters, and every machine's bridges
+//! - `POST /api/admin/tunnel/<id>/lease`: rotates the attach token, sets a server-enforced lease TTL, closes stale
+//!   bridges, and returns `{ id, hostname, token, leaseExpiresAt, certificateReady, certificate }`
+//! - `POST /api/admin/tunnel/<id>/revoke`: revokes the lease, rotates `token_hash` to an unreturned value, and
+//!   immediately disconnects all active bridges and open visitor streams
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -14,8 +18,14 @@ use futures_util::future::BoxFuture;
 use hyper::{Response, StatusCode};
 use serde_json::json;
 
-use crate::http::{Admin, App, Body, json_response, response};
+use crate::http::{Admin, App, Body, json_response, percent_decode, response};
 use crate::migration::{self, ExportFile};
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LeaseRequest {
+    ttl_ms: u64,
+}
 
 pub struct TokenAdmin {
     pub token_hash: String,
@@ -115,7 +125,69 @@ impl Admin for TokenAdmin {
                         &json!({ "error": format!("{error:#}") }),
                     ),
                 },
-                _ => response(StatusCode::NOT_FOUND),
+                other => {
+                    if let Some(rest) = other.strip_prefix("tunnel/") {
+                        if let Some(raw_id) = rest.strip_suffix("/lease")
+                            && !raw_id.is_empty()
+                            && !raw_id.contains('/')
+                        {
+                            let id = percent_decode(raw_id);
+                            let request: LeaseRequest =
+                                match serde_json::from_slice::<LeaseRequest>(&body) {
+                                Ok(request) if request.ttl_ms > 0 => request,
+                                Ok(_) => {
+                                    return json_response(
+                                        StatusCode::BAD_REQUEST,
+                                        &json!({ "error": "ttlMs must be greater than 0" }),
+                                    );
+                                }
+                                Err(error) => {
+                                    return json_response(
+                                        StatusCode::BAD_REQUEST,
+                                        &json!({ "error": error.to_string() }),
+                                    );
+                                }
+                            };
+                            return match service.lease_tunnel(&id, request.ttl_ms).await {
+                                Ok(Some(grant)) => json_response(StatusCode::OK, &grant),
+                                Ok(None) => json_response(
+                                    StatusCode::NOT_FOUND,
+                                    &json!({
+                                        "_tag": "TunnelNotFoundError",
+                                        "tunnelID": id,
+                                        "message": "Tunnel not found"
+                                    }),
+                                ),
+                                Err(error) => json_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    &json!({ "error": format!("{error:#}") }),
+                                ),
+                            };
+                        }
+                        if let Some(raw_id) = rest.strip_suffix("/revoke")
+                            && !raw_id.is_empty()
+                            && !raw_id.contains('/')
+                        {
+                            let id = percent_decode(raw_id);
+                            return match service.revoke_lease(&id).await {
+                                Ok(Some(revoked)) => json_response(StatusCode::OK, &revoked),
+                                Ok(None) => json_response(
+                                    StatusCode::NOT_FOUND,
+                                    &json!({
+                                        "_tag": "TunnelNotFoundError",
+                                        "tunnelID": id,
+                                        "message": "Tunnel not found"
+                                    }),
+                                ),
+                                Err(error) => json_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    &json!({ "error": format!("{error:#}") }),
+                                ),
+                            };
+                        }
+                    }
+                    response(StatusCode::NOT_FOUND)
+                }
             }
         }
         .boxed()
