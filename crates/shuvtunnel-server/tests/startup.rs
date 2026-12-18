@@ -136,3 +136,28 @@ async fn startup_gets_through_a_slow_database_connection() {
     eprintln!("startup took {:?}", started.elapsed());
     drop(server);
 }
+
+#[tokio::test]
+async fn acme_dns_follow_cname_requires_sweep_suffix_at_startup() {
+    shuvtunnel_server::install_crypto_provider();
+    let dir = tempfile::tempdir().unwrap();
+    for missing in [None, Some(""), Some("   ")] {
+        let mut config = common::config(
+            dir.path(),
+            "mysql://root@127.0.0.1:1/shuvtunnel",
+            &["--startup-db-timeout-ms=1000"],
+        );
+        config.issuer = shuvtunnel_server::config::IssuerKind::Acme;
+        config.dns_provider = shuvtunnel_server::config::DnsKind::Cloudflare;
+        config.acme_dns_follow_cname = true;
+        config.acme_dns_sweep_suffix = missing.map(str::to_owned);
+
+        let Err(error) = Server::build(config, Clock::system()).await else {
+            panic!("startup succeeded with ACME_DNS_FOLLOW_CNAME=true and suffix={missing:?}");
+        };
+        assert!(
+            format!("{error:#}").contains("ACME_DNS_SWEEP_SUFFIX is required"),
+            "{missing:?}: {error:#}"
+        );
+    }
+}

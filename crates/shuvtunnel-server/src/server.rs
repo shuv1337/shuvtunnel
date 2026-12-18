@@ -71,8 +71,25 @@ pub fn http_client(extra: Option<&std::path::Path>) -> Result<reqwest::Client> {
         .build()?)
 }
 
+/// Validates ACME DNS configuration at startup (before connecting to the database or building the server).
+fn validate_acme_dns_config(config: &Config) -> Result<Option<String>> {
+    if config.issuer != IssuerKind::Acme {
+        return Ok(None);
+    }
+    match config.dns_provider {
+        DnsKind::Cloudflare => crate::dns::validate_cloudflare_cname_config(
+            config.acme_dns_follow_cname,
+            config.acme_dns_sweep_suffix.as_deref(),
+        ),
+        DnsKind::Exec | DnsKind::Challtestsrv => {
+            crate::dns::normalize_sweep_suffix(config.acme_dns_sweep_suffix.as_deref())
+        }
+    }
+}
+
 impl Server {
     pub async fn build(config: Config, clock: Clock) -> Result<Self> {
+        validate_acme_dns_config(&config)?;
         let url = config
             .database_url
             .as_deref()
@@ -126,8 +143,7 @@ impl Server {
                 (Issuer::Local(ca), Some(pem))
             }
             IssuerKind::Acme => {
-                let sweep_suffix =
-                    crate::dns::normalize_sweep_suffix(config.acme_dns_sweep_suffix.as_deref())?;
+                let sweep_suffix = validate_acme_dns_config(&config)?;
                 let dns = match config.dns_provider {
                     DnsKind::Cloudflare => config
                         .cloudflare_api_token
@@ -138,6 +154,7 @@ impl Server {
                             api: config.cloudflare_api_url.trim_end_matches('/').to_owned(),
                             zone_id: config.cloudflare_zone_id.clone(),
                             token,
+                            domain: config.domain.to_ascii_lowercase(),
                             follow_cname: config.acme_dns_follow_cname,
                             sweep_suffix,
                             doh_resolvers: crate::dns::default_doh_resolvers(),

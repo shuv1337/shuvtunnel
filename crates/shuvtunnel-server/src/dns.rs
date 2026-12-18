@@ -21,9 +21,11 @@ pub enum DnsProvider {
         api: String,
         zone_id: String,
         token: String,
+        /// The server's normalized domain, used to tag created TXT records for sweep ownership.
+        domain: String,
         /// Follow `_acme-challenge.<host>` CNAME delegations via DoH before writing/deleting TXT records.
         follow_cname: bool,
-        /// Optional delegated validation zone suffix (normalized lowercase, no leading/trailing dots).
+        /// Delegated validation zone suffix (normalized lowercase, validated DNS name).
         sweep_suffix: Option<String>,
         /// DNS-over-HTTPS JSON endpoints used for CNAME resolution.
         doh_resolvers: Vec<String>,
@@ -52,29 +54,117 @@ pub fn default_doh_resolvers() -> Vec<String> {
 /// Maximum number of CNAME hops followed during `_acme-challenge` delegation resolution.
 const MAX_CNAME_HOPS: usize = 4;
 
+/// Maximum total length of a normalized DNS name (RFC 1035, excluding root dot).
+const MAX_DNS_NAME_LEN: usize = 253;
+/// Maximum length of a single DNS label (RFC 1035).
+const MAX_DNS_LABEL_LEN: usize = 63;
+
 /// Normalizes a DNS name for comparison: trims whitespace, strips trailing dots, and ASCII-lowercases.
 pub(crate) fn normalize_dns_name(name: &str) -> String {
     name.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
-/// Normalizes an optional `ACME_DNS_SWEEP_SUFFIX` value, failing closed on invalid non-empty inputs (e.g. `.`).
-pub fn normalize_sweep_suffix(raw: Option<&str>) -> Result<Option<String>> {
-    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
-        return Ok(None);
-    };
-    let normalized = raw.trim_matches('.').to_ascii_lowercase();
-    if normalized.is_empty() {
-        bail!("ACME_DNS_SWEEP_SUFFIX must be a valid DNS suffix");
+/// Validates and normalizes a DNS name:
+/// - Strips at most one trailing dot (FQDN form); rejects leading/multiple dots and empty labels (`..`).
+/// - Enforces total length `1..=253`, at least 2 labels, and each label `1..=63` characters.
+/// - Enforces ASCII letters/digits/hyphens with no leading/trailing hyphens in host labels (no wildcards `*`,
+///   no whitespace, no non-ASCII, no control chars).
+/// - When `allow_leading_underscore` is `true`, permits a single leading `_` on the first label only (for
+///   `_acme-challenge.<host>`), with the remainder of that label still adhering to host-label rules.
+pub fn validate_dns_name(raw: &str, allow_leading_underscore: bool) -> Result<String> {
+    if raw.is_empty() {
+        bail!("DNS name must not be empty");
     }
-    Ok(Some(normalized))
+    let stripped = raw.strip_suffix('.').unwrap_or(raw);
+    if stripped.is_empty() {
+        bail!("DNS name must not be empty");
+    }
+    if stripped.len() > MAX_DNS_NAME_LEN {
+        bail!("DNS name exceeds maximum length of {MAX_DNS_NAME_LEN} characters");
+    }
+    let labels: Vec<&str> = stripped.split('.').collect();
+    if labels.len() < 2 {
+        bail!("DNS name {raw:?} must contain at least two labels");
+    }
+    for (index, label) in labels.iter().enumerate() {
+        if label.is_empty() {
+            bail!("DNS name {raw:?} contains an empty label");
+        }
+        if label.len() > MAX_DNS_LABEL_LEN {
+            bail!("DNS label {label:?} exceeds maximum length of {MAX_DNS_LABEL_LEN} characters");
+        }
+        let host_part = if allow_leading_underscore && index == 0 && label.starts_with('_') {
+            let rest = &label[1..];
+            if rest.is_empty() {
+                bail!("DNS label {label:?} must not be a bare underscore");
+            }
+            rest
+        } else {
+            label
+        };
+        let bytes = host_part.as_bytes();
+        if !bytes
+            .first()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+            || !bytes
+                .last()
+                .is_some_and(|byte| byte.is_ascii_alphanumeric())
+            || !bytes
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+        {
+            bail!("DNS label {label:?} in {raw:?} contains invalid characters");
+        }
+    }
+    Ok(stripped.to_ascii_lowercase())
 }
 
-/// Whether `name` equals `suffix` or is a subdomain of `suffix` (dot-boundary safe, case-insensitive,
-/// trailing-dot normalized).
-pub(crate) fn matches_suffix(name: &str, suffix: &str) -> bool {
+/// Normalizes and validates an optional `ACME_DNS_SWEEP_SUFFIX` value, failing closed on invalid non-empty inputs.
+pub fn normalize_sweep_suffix(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.chars().any(char::is_control) {
+        bail!("ACME_DNS_SWEEP_SUFFIX must not contain control characters");
+    }
+    let trimmed = raw.trim_matches(' ');
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    // Permit a single optional leading dot (e.g. `.acme.latitudes.tools`).
+    let candidate = trimmed.strip_prefix('.').unwrap_or(trimmed);
+    let validated = validate_dns_name(candidate, false)
+        .map_err(|error| anyhow!("ACME_DNS_SWEEP_SUFFIX is invalid: {error}"))?;
+    Ok(Some(validated))
+}
+
+/// Validates and normalizes `ACME_DNS_SWEEP_SUFFIX` for Cloudflare DNS, failing closed when
+/// `ACME_DNS_FOLLOW_CNAME=true` is configured without a valid suffix boundary.
+pub fn validate_cloudflare_cname_config(
+    follow_cname: bool,
+    raw_sweep_suffix: Option<&str>,
+) -> Result<Option<String>> {
+    let sweep_suffix = normalize_sweep_suffix(raw_sweep_suffix)?;
+    if follow_cname && sweep_suffix.is_none() {
+        bail!(
+            "ACME_DNS_SWEEP_SUFFIX is required when ACME_DNS_FOLLOW_CNAME=true with Cloudflare DNS"
+        );
+    }
+    Ok(sweep_suffix)
+}
+
+/// Whether `name` is a strict child of `suffix` (`<label>.<suffix>`, never equal to `suffix` itself;
+/// dot-boundary safe, case-insensitive, trailing-dot normalized).
+pub(crate) fn is_strict_child_of(name: &str, suffix: &str) -> bool {
     let name = normalize_dns_name(name);
     let suffix = normalize_dns_name(suffix);
-    !suffix.is_empty() && (name == suffix || name.ends_with(&format!(".{suffix}")))
+    !suffix.is_empty() && name.len() > suffix.len() + 1 && name.ends_with(&format!(".{suffix}"))
+}
+
+/// Deterministic Cloudflare DNS record `comment` tag marking TXT records owned by this `shuvtunnel` instance.
+pub(crate) fn ownership_comment(domain: &str) -> Option<String> {
+    let domain = normalize_dns_name(domain);
+    (!domain.is_empty()).then(|| format!("shuvtunnel-acme:{domain}"))
 }
 
 /// How long a hook may run before it is killed.
@@ -145,6 +235,9 @@ pub struct Listed {
     /// RFC 3339.
     #[serde(default)]
     pub created_on: String,
+    /// Cloudflare DNS record comment (used to verify ownership when sweeping delegated suffixes).
+    #[serde(default)]
+    pub comment: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -177,7 +270,8 @@ struct Created {
 impl DnsProvider {
     /// Resolves the Cloudflare TXT record name for `name`: returns `name` unchanged when CNAME following is
     /// disabled, or follows the `_acme-challenge` CNAME chain via DoH (failing closed on missing CNAME,
-    /// cycles, >4 hops, or a target outside `sweep_suffix` when configured).
+    /// cycles, >4 hops, malformed DNS names, missing `sweep_suffix`, or a target that is not a strict child
+    /// `<label>.<sweep_suffix>`).
     async fn resolve_target(&self, name: &str) -> Result<String> {
         let Self::Cloudflare {
             http,
@@ -192,7 +286,12 @@ impl DnsProvider {
         if !follow_cname {
             return Ok(name.to_owned());
         }
-        resolve_cname_chain(http, doh_resolvers, name, sweep_suffix.as_deref()).await
+        let Some(suffix) = sweep_suffix.as_deref() else {
+            bail!(
+                "ACME_DNS_SWEEP_SUFFIX is required when ACME_DNS_FOLLOW_CNAME=true with Cloudflare DNS"
+            );
+        };
+        resolve_cname_chain(http, doh_resolvers, name, suffix).await
     }
 
     /// Creates a TXT record `name` (a full name, `_acme-challenge.<host>`) with `value`, TTL 60. A record that
@@ -205,14 +304,24 @@ impl DnsProvider {
                 api,
                 zone_id,
                 token,
+                domain,
                 ..
             } => {
                 let target = self.resolve_target(name).await?;
+                let mut payload = json!({
+                    "type": "TXT",
+                    "name": target,
+                    "content": value,
+                    "ttl": 60,
+                });
+                if let Some(comment) = ownership_comment(domain) {
+                    payload["comment"] = json!(comment);
+                }
                 let response = http
                     .post(format!("{api}/zones/{zone_id}/dns_records"))
                     .bearer_auth(token)
                     .timeout(Duration::from_secs(30))
-                    .json(&json!({ "type": "TXT", "name": target, "content": value, "ttl": 60 }))
+                    .json(&payload)
                     .send()
                     .await?;
                 let status = response.status();
@@ -537,6 +646,7 @@ impl DnsProvider {
         }
         let domain = normalize_dns_name(domain);
         let domain_suffix = format!(".{domain}");
+        let expected_comment = ownership_comment(&domain);
         let mut swept = 0;
         for record in records {
             if swept >= limit {
@@ -544,16 +654,21 @@ impl DnsProvider {
             }
             let name = normalize_dns_name(&record.name);
             let value = record.content.trim_matches('"');
-            let name_matches = match sweep_suffix {
-                Some(suffix) => matches_suffix(&name, suffix),
-                None => {
+            let (name_matches, owned) = match sweep_suffix {
+                Some(suffix) => (
+                    is_strict_child_of(&name, suffix),
+                    expected_comment.is_some() && record.comment == expected_comment,
+                ),
+                None => (
                     name.starts_with("_acme-challenge.")
                         && (name.ends_with(&domain_suffix)
-                            || name == format!("_acme-challenge.{domain}"))
-                }
+                            || name == format!("_acme-challenge.{domain}")),
+                    true,
+                ),
             };
-            // Only what issuance makes: a matching challenge name and a SHA-256 in base64url.
+            // Only what issuance makes: a matching owned challenge name and a SHA-256 in base64url.
             let ours = name_matches
+                && owned
                 && value.len() == 43
                 && value
                     .bytes()
@@ -599,20 +714,21 @@ struct DnsAnswer {
 /// Resolves a CNAME delegation chain via DNS-over-HTTPS (`type=CNAME`, RR type `5`).
 ///
 /// Fails closed:
+/// - Validates the origin name, `sweep_suffix`, every CNAME hop, and the final target with [`validate_dns_name`].
 /// - Requires at least one CNAME hop (refuses to fall back to `name`).
 /// - Rejects cycles and chains exceeding [`MAX_CNAME_HOPS`] (4) hops.
 /// - Normalizes trailing dots and compares DNS names ASCII case-insensitively.
-/// - When `sweep_suffix` is `Some`, asserts the final target equals or ends with `.<sweep_suffix>`.
+/// - Asserts the final target is a strict child `<label>.<sweep_suffix>` (never equal to `sweep_suffix`).
 pub async fn resolve_cname_chain(
     http: &reqwest::Client,
     resolvers: &[String],
     name: &str,
-    sweep_suffix: Option<&str>,
+    sweep_suffix: &str,
 ) -> Result<String> {
-    let origin = normalize_dns_name(name);
-    if origin.is_empty() {
-        bail!("cannot resolve CNAME for empty DNS name");
-    }
+    let origin = validate_dns_name(name, true)
+        .map_err(|error| anyhow!("invalid ACME challenge DNS name {name:?}: {error}"))?;
+    let suffix = validate_dns_name(sweep_suffix, false)
+        .map_err(|error| anyhow!("invalid ACME_DNS_SWEEP_SUFFIX {sweep_suffix:?}: {error}"))?;
     if resolvers.is_empty() {
         bail!("no DoH resolvers configured for CNAME resolution");
     }
@@ -629,9 +745,6 @@ pub async fn resolve_cname_chain(
             let Some(next) = find_next_cname(&answers, &queried, &current)? else {
                 break;
             };
-            if next.is_empty() {
-                bail!("CNAME record for {current} had an empty target");
-            }
             if !visited.insert(next.clone()) {
                 bail!("CNAME cycle detected while resolving {origin}: {current} -> {next}");
             }
@@ -655,25 +768,24 @@ pub async fn resolve_cname_chain(
         );
     }
 
-    if let Some(suffix) = sweep_suffix {
-        let suffix = normalize_dns_name(suffix);
-        if !matches_suffix(&current, &suffix) {
-            bail!(
-                "resolved CNAME target {current} for {origin} is outside ACME_DNS_SWEEP_SUFFIX ({suffix})"
-            );
-        }
+    let final_target = validate_dns_name(&current, false)
+        .map_err(|error| anyhow!("invalid final CNAME target {current:?} for {origin}: {error}"))?;
+    if !is_strict_child_of(&final_target, &suffix) {
+        bail!(
+            "resolved CNAME target {final_target} for {origin} is outside ACME_DNS_SWEEP_SUFFIX ({suffix})"
+        );
     }
 
-    Ok(current)
+    Ok(final_target)
 }
 
-/// Finds the single normalized CNAME target for `current` in a DoH `Answer` list.
+/// Finds the single validated, normalized CNAME target for `current` in a DoH `Answer` list.
 fn find_next_cname(
     answers: &[(Option<String>, String)],
     queried: &str,
     current: &str,
 ) -> Result<Option<String>> {
-    let mut target: Option<&str> = None;
+    let mut target: Option<String> = None;
     for (owner, data) in answers {
         let matches_owner = match owner.as_deref() {
             Some(owner) => owner == current,
@@ -682,15 +794,19 @@ fn find_next_cname(
         if !matches_owner {
             continue;
         }
-        match target {
-            None => target = Some(data.as_str()),
-            Some(existing) if existing == data => {}
+        let validated = validate_dns_name(data, true)
+            .map_err(|error| anyhow!("invalid CNAME target {data:?} for {current}: {error}"))?;
+        match &target {
+            None => target = Some(validated),
+            Some(existing) if *existing == validated => {}
             Some(existing) => {
-                bail!("multiple conflicting CNAME targets for {current}: {existing} and {data}");
+                bail!(
+                    "multiple conflicting CNAME targets for {current}: {existing} and {validated}"
+                );
             }
         }
     }
-    Ok(target.map(str::to_owned))
+    Ok(target)
 }
 
 /// Queries DoH resolvers for CNAME records (RR type `5`) of `name`.
@@ -752,7 +868,7 @@ async fn query_cname_answers(
             .map(|answer| {
                 let owner =
                     (!answer.name.trim().is_empty()).then(|| normalize_dns_name(&answer.name));
-                (owner, normalize_dns_name(&answer.data))
+                (owner, answer.data)
             })
             .collect();
         return Ok(cnames);
@@ -888,12 +1004,19 @@ mod tests {
     use hyper::{Method, Request, Response, StatusCode};
     use hyper_util::rt::TokioIo;
 
+    struct MockRecord {
+        name: String,
+        content: String,
+        created_on: String,
+        comment: Option<String>,
+    }
+
     #[derive(Default)]
     struct MockState {
         /// Maps lowercase owner name -> `(Status, Answer JSON array)` for DoH CNAME queries.
         doh: HashMap<String, (u32, Vec<serde_json::Value>)>,
-        /// Cloudflare TXT records: id -> `(name, content, created_on)`.
-        cf_records: HashMap<String, (String, String, String)>,
+        /// Cloudflare TXT records by record ID.
+        cf_records: HashMap<String, MockRecord>,
         cf_counter: usize,
         cf_posts: usize,
         cf_deletes: usize,
@@ -957,10 +1080,14 @@ mod tests {
                     let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
                     let name = payload["name"].as_str().unwrap().to_owned();
                     let content = payload["content"].as_str().unwrap().to_owned();
+                    let comment = payload
+                        .get("comment")
+                        .and_then(|value| value.as_str())
+                        .map(str::to_owned);
                     if state
                         .cf_records
                         .values()
-                        .any(|(n, c, _)| *n == name && *c == content)
+                        .any(|rec| rec.name == name && rec.content == content)
                     {
                         return json_response(
                             400,
@@ -973,9 +1100,15 @@ mod tests {
                     }
                     state.cf_counter += 1;
                     let id = format!("rec-{}", state.cf_counter);
-                    state
-                        .cf_records
-                        .insert(id.clone(), (name, content, "2026-10-20T10:00:00Z".into()));
+                    state.cf_records.insert(
+                        id.clone(),
+                        MockRecord {
+                            name,
+                            content,
+                            created_on: "2026-10-20T10:00:00Z".into(),
+                            comment,
+                        },
+                    );
                     json_response(
                         200,
                         json!({ "success": true, "errors": [], "result": { "id": id } }),
@@ -985,24 +1118,25 @@ mod tests {
                     let mut result: Vec<serde_json::Value> = state
                         .cf_records
                         .iter()
-                        .filter(|(_, (name, _, _))| {
+                        .filter(|(_, rec)| {
                             if let Some(exact) = query.get("name") {
-                                name == exact
+                                rec.name == *exact
                             } else if let Some(prefix) = query.get("name.startswith") {
-                                name.starts_with(prefix.as_str())
+                                rec.name.starts_with(prefix.as_str())
                             } else if let Some(suffix) = query.get("name.endswith") {
-                                name.ends_with(suffix.as_str())
+                                rec.name.ends_with(suffix.as_str())
                             } else {
                                 true
                             }
                         })
-                        .map(|(id, (name, content, created_on))| {
+                        .map(|(id, rec)| {
                             json!({
                                 "id": id,
                                 "type": "TXT",
-                                "name": name,
-                                "content": format!("\"{content}\""),
-                                "created_on": created_on,
+                                "name": rec.name,
+                                "content": format!("\"{}\"", rec.content),
+                                "created_on": rec.created_on,
+                                "comment": rec.comment,
                             })
                         })
                         .collect();
@@ -1047,6 +1181,7 @@ mod tests {
             api: format!("http://{addr}/cf"),
             zone_id: "zone".into(),
             token: "token".into(),
+            domain: "tunnel.latitudes.dev".into(),
             follow_cname,
             sweep_suffix: sweep_suffix.map(str::to_owned),
             doh_resolvers: vec![format!("http://{addr}/doh")],
@@ -1063,6 +1198,81 @@ mod tests {
         );
         assert!(normalize_sweep_suffix(Some(".")).is_err());
         assert!(normalize_sweep_suffix(Some("...")).is_err());
+    }
+
+    #[test]
+    fn validate_dns_name_and_sweep_suffix_reject_malformed_names() {
+        let overlong_label = format!("{}.acme.example", "a".repeat(64));
+        let overlong_name = format!(
+            "{}.{}.{}.{}.example",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(63)
+        );
+        assert!(overlong_name.len() > 253);
+
+        let invalid_names = [
+            "*.acme.example",
+            "bad..acme.example",
+            "-bad.acme.example",
+            "bad-.acme.example",
+            "localhost",
+            "singlelabel",
+            "acme.example..",
+            "..acme.example",
+            overlong_label.as_str(),
+            overlong_name.as_str(),
+            "b\u{00fc}cher.example",
+            "bad\nname.example",
+            "bad\0name.example",
+            "bad name.example",
+            "_acme.example",
+        ];
+
+        for bad in invalid_names {
+            assert!(
+                validate_dns_name(bad, false).is_err(),
+                "validate_dns_name unexpectedly accepted {bad:?}"
+            );
+            assert!(
+                normalize_sweep_suffix(Some(bad)).is_err(),
+                "normalize_sweep_suffix unexpectedly accepted {bad:?}"
+            );
+        }
+
+        // Valid 63-char label and 253-char name are accepted.
+        let max_label = format!("{}.acme.example", "a".repeat(63));
+        assert_eq!(
+            validate_dns_name(&max_label, false).unwrap(),
+            max_label.to_ascii_lowercase()
+        );
+        // Leading underscore on the first label is allowed only when opted in for `_acme-challenge`.
+        assert_eq!(
+            validate_dns_name("_acme-challenge.abc.tunnel.latitudes.dev.", true).unwrap(),
+            "_acme-challenge.abc.tunnel.latitudes.dev"
+        );
+        assert!(validate_dns_name("_-bad.tunnel.latitudes.dev", true).is_err());
+        assert!(validate_dns_name("_bad-.tunnel.latitudes.dev", true).is_err());
+        assert!(validate_dns_name("a._bad.tunnel.latitudes.dev", true).is_err());
+    }
+
+    #[test]
+    fn cloudflare_cname_config_requires_non_empty_sweep_suffix() {
+        assert_eq!(validate_cloudflare_cname_config(false, None).unwrap(), None);
+        assert_eq!(
+            validate_cloudflare_cname_config(true, Some("acme.latitudes.tools")).unwrap(),
+            Some("acme.latitudes.tools".into())
+        );
+        for missing in [None, Some(""), Some("   ")] {
+            let err = validate_cloudflare_cname_config(true, missing)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("ACME_DNS_SWEEP_SUFFIX is required"),
+                "{missing:?}: {err}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1090,13 +1300,17 @@ mod tests {
         assert_eq!(record.name, "_acme-challenge.abc.tunnel.latitudes.dev");
         assert!(record.id.is_some());
 
-        // Cloudflare received the normalized delegated CNAME target.
+        // Cloudflare received the normalized delegated CNAME target and ownership comment.
         {
             let guard = state.lock().unwrap();
             assert_eq!(guard.cf_posts, 1);
             let stored = guard.cf_records.get(record.id.as_deref().unwrap()).unwrap();
-            assert_eq!(stored.0, "abc.acme.latitudes.tools");
-            assert_eq!(stored.1, value);
+            assert_eq!(stored.name, "abc.acme.latitudes.tools");
+            assert_eq!(stored.content, value);
+            assert_eq!(
+                stored.comment.as_deref(),
+                Some("shuvtunnel-acme:tunnel.latitudes.dev")
+            );
         }
 
         // Duplicate create_txt resolves the existing record via find_txt_at on the target.
@@ -1200,7 +1414,7 @@ mod tests {
             &http,
             &resolvers,
             "_acme-challenge.two.tunnel.latitudes.dev",
-            Some("acme.latitudes.tools"),
+            "acme.latitudes.tools",
         )
         .await
         .unwrap();
@@ -1210,7 +1424,7 @@ mod tests {
             &http,
             &resolvers,
             "_acme-challenge.four.tunnel.latitudes.dev",
-            Some("acme.latitudes.tools"),
+            "acme.latitudes.tools",
         )
         .await
         .unwrap();
@@ -1220,7 +1434,7 @@ mod tests {
             &http,
             &resolvers,
             "_acme-challenge.five.tunnel.latitudes.dev",
-            Some("acme.latitudes.tools"),
+            "acme.latitudes.tools",
         )
         .await
         .unwrap_err()
@@ -1272,12 +1486,100 @@ mod tests {
             "_acme-challenge.self.tunnel.latitudes.dev",
             "_acme-challenge.loop.tunnel.latitudes.dev",
         ] {
-            let err = resolve_cname_chain(&http, &resolvers, name, None)
+            let err = resolve_cname_chain(&http, &resolvers, name, "acme.latitudes.tools")
                 .await
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("cycle"), "{name}: {err}");
         }
+    }
+
+    #[tokio::test]
+    async fn malformed_cname_targets_are_rejected() {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let overlong_label = format!("{}.acme.latitudes.tools.", "a".repeat(64));
+        let cases = [
+            (
+                "_acme-challenge.wild.tunnel.latitudes.dev",
+                "*.acme.latitudes.tools.",
+            ),
+            (
+                "_acme-challenge.dots.tunnel.latitudes.dev",
+                "bad..acme.latitudes.tools.",
+            ),
+            (
+                "_acme-challenge.hyph.tunnel.latitudes.dev",
+                "-bad.acme.latitudes.tools.",
+            ),
+            (
+                "_acme-challenge.single.tunnel.latitudes.dev",
+                "singlelabel.",
+            ),
+            (
+                "_acme-challenge.long.tunnel.latitudes.dev",
+                overlong_label.as_str(),
+            ),
+            (
+                "_acme-challenge.ctrl.tunnel.latitudes.dev",
+                "bad\nname.acme.latitudes.tools.",
+            ),
+            (
+                "_acme-challenge.utf8.tunnel.latitudes.dev",
+                "b\u{00fc}cher.acme.latitudes.tools.",
+            ),
+        ];
+        {
+            let mut guard = state.lock().unwrap();
+            for (origin, target) in cases {
+                guard.doh.insert(
+                    origin.into(),
+                    (0, vec![cname_rr(&format!("{origin}."), target)]),
+                );
+            }
+        }
+        let addr = start_mock(state.clone()).await;
+        let dns = cf_provider(addr, true, Some("acme.latitudes.tools"));
+
+        for (origin, target) in cases {
+            let err = dns
+                .create_txt(origin, &"x".repeat(43))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("invalid CNAME target"),
+                "{origin} -> {target:?}: {err}"
+            );
+        }
+        assert_eq!(state.lock().unwrap().cf_posts, 0);
+    }
+
+    #[tokio::test]
+    async fn follow_cname_without_sweep_suffix_fails_closed() {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        state.lock().unwrap().doh.insert(
+            "_acme-challenge.nosuffix.tunnel.latitudes.dev".into(),
+            (
+                0,
+                vec![cname_rr(
+                    "_acme-challenge.nosuffix.tunnel.latitudes.dev.",
+                    "nosuffix.acme.latitudes.tools.",
+                )],
+            ),
+        );
+        let addr = start_mock(state.clone()).await;
+        let dns = cf_provider(addr, true, None);
+
+        let err = dns
+            .create_txt(
+                "_acme-challenge.nosuffix.tunnel.latitudes.dev",
+                &"z".repeat(43),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ACME_DNS_SWEEP_SUFFIX is required"), "{err}");
+        assert_eq!(state.lock().unwrap().cf_posts, 0);
     }
 
     #[tokio::test]
@@ -1342,14 +1644,25 @@ mod tests {
                     )],
                 ),
             );
-            // Exact suffix match IS allowed.
+            // Bare suffix apex must be rejected (targets must be strict children `<label>.<suffix>`).
             guard.doh.insert(
-                "_acme-challenge.exact.tunnel.latitudes.dev".into(),
+                "_acme-challenge.apex.tunnel.latitudes.dev".into(),
                 (
                     0,
                     vec![cname_rr(
-                        "_acme-challenge.exact.tunnel.latitudes.dev.",
+                        "_acme-challenge.apex.tunnel.latitudes.dev.",
                         "acme.latitudes.tools.",
+                    )],
+                ),
+            );
+            // Strict child IS allowed.
+            guard.doh.insert(
+                "_acme-challenge.valid.tunnel.latitudes.dev".into(),
+                (
+                    0,
+                    vec![cname_rr(
+                        "_acme-challenge.valid.tunnel.latitudes.dev.",
+                        "valid.acme.latitudes.tools.",
                     )],
                 ),
             );
@@ -1360,6 +1673,7 @@ mod tests {
         for name in [
             "_acme-challenge.evil.tunnel.latitudes.dev",
             "_acme-challenge.boundary.tunnel.latitudes.dev",
+            "_acme-challenge.apex.tunnel.latitudes.dev",
         ] {
             let err = dns
                 .create_txt(name, &"c".repeat(43))
@@ -1381,21 +1695,22 @@ mod tests {
         assert_eq!(state.lock().unwrap().cf_posts, 0);
         assert_eq!(state.lock().unwrap().cf_deletes, 0);
 
-        // Exact suffix match succeeds.
-        let exact = dns
+        // Strict child target succeeds.
+        let valid = dns
             .create_txt(
-                "_acme-challenge.exact.tunnel.latitudes.dev",
+                "_acme-challenge.valid.tunnel.latitudes.dev",
                 &"d".repeat(43),
             )
             .await
             .unwrap();
-        assert!(exact.id.is_some());
+        assert!(valid.id.is_some());
         assert_eq!(state.lock().unwrap().cf_posts, 1);
     }
 
     #[tokio::test]
-    async fn sweep_with_suffix_and_cname_in_flight_deletes_only_stale_delegated_records() {
+    async fn sweep_with_suffix_and_cname_in_flight_deletes_only_owned_stale_delegated_records() {
         let state = Arc::new(Mutex::new(MockState::default()));
+        let ours = Some("shuvtunnel-acme:tunnel.latitudes.dev".to_owned());
         {
             let mut guard = state.lock().unwrap();
             guard.doh.insert(
@@ -1412,58 +1727,98 @@ mod tests {
             let recent = "2026-10-20T11:55:00Z".to_owned();
             let challenge = |ch: char| ch.to_string().repeat(43);
 
-            // Should be SWEPT: stale challenge records matching ACME_DNS_SWEEP_SUFFIX.
+            // Should be SWEPT: stale owned strict-child challenge record under ACME_DNS_SWEEP_SUFFIX.
             guard.cf_records.insert(
                 "sweep-1".into(),
-                (
-                    "stale1.acme.latitudes.tools".into(),
-                    challenge('a'),
-                    old.clone(),
-                ),
-            );
-            guard.cf_records.insert(
-                "sweep-2".into(),
-                ("acme.latitudes.tools".into(), challenge('b'), old.clone()),
+                MockRecord {
+                    name: "stale1.acme.latitudes.tools".into(),
+                    content: challenge('a'),
+                    created_on: old.clone(),
+                    comment: ours.clone(),
+                },
             );
 
             // Should be KEPT:
-            // 1. Mapped via CNAME from in_flight `_acme-challenge.inflight.tunnel.latitudes.dev`.
+            // 1. Bare suffix apex — never swept even with our ownership tag.
+            guard.cf_records.insert(
+                "keep-apex".into(),
+                MockRecord {
+                    name: "acme.latitudes.tools".into(),
+                    content: challenge('b'),
+                    created_on: old.clone(),
+                    comment: ours.clone(),
+                },
+            );
+            // 2. Unrelated challenge-shaped TXT under the suffix with NO ownership comment.
+            guard.cf_records.insert(
+                "keep-unowned-no-comment".into(),
+                MockRecord {
+                    name: "other-issuer.acme.latitudes.tools".into(),
+                    content: challenge('g'),
+                    created_on: old.clone(),
+                    comment: None,
+                },
+            );
+            // 3. Unrelated challenge-shaped TXT under the suffix owned by ANOTHER service/domain.
+            guard.cf_records.insert(
+                "keep-other-owner".into(),
+                MockRecord {
+                    name: "rmm.acme.latitudes.tools".into(),
+                    content: challenge('h'),
+                    created_on: old.clone(),
+                    comment: Some("shuvtunnel-acme:rmm.latitudes.io".into()),
+                },
+            );
+            // 4. Mapped via CNAME from in_flight `_acme-challenge.inflight.tunnel.latitudes.dev`.
             guard.cf_records.insert(
                 "keep-inflight".into(),
-                (
-                    "inflight.acme.latitudes.tools".into(),
-                    challenge('c'),
-                    old.clone(),
-                ),
+                MockRecord {
+                    name: "inflight.acme.latitudes.tools".into(),
+                    content: challenge('c'),
+                    created_on: old.clone(),
+                    comment: ours.clone(),
+                },
             );
-            // 2. Too recent.
+            // 5. Too recent.
             guard.cf_records.insert(
                 "keep-recent".into(),
-                ("recent.acme.latitudes.tools".into(), challenge('d'), recent),
+                MockRecord {
+                    name: "recent.acme.latitudes.tools".into(),
+                    content: challenge('d'),
+                    created_on: recent,
+                    comment: ours.clone(),
+                },
             );
-            // 3. Not a 43-char base64url challenge value.
+            // 6. Not a 43-char base64url challenge value.
             guard.cf_records.insert(
                 "keep-spf".into(),
-                (
-                    "txt.acme.latitudes.tools".into(),
-                    "v=spf1 -all".into(),
-                    old.clone(),
-                ),
+                MockRecord {
+                    name: "txt.acme.latitudes.tools".into(),
+                    content: "v=spf1 -all".into(),
+                    created_on: old.clone(),
+                    comment: ours.clone(),
+                },
             );
-            // 4. Missing dot boundary (`evil-acme.latitudes.tools` ends with `acme.latitudes.tools`
+            // 7. Missing dot boundary (`evil-acme.latitudes.tools` ends with `acme.latitudes.tools`
             //    string-wise, so Cloudflare's `name.endswith` returns it, but sweep must reject it!).
             guard.cf_records.insert(
                 "keep-boundary".into(),
-                (
-                    "evil-acme.latitudes.tools".into(),
-                    challenge('e'),
-                    old.clone(),
-                ),
+                MockRecord {
+                    name: "evil-acme.latitudes.tools".into(),
+                    content: challenge('e'),
+                    created_on: old.clone(),
+                    comment: ours.clone(),
+                },
             );
-            // 5. Unrelated record in the zone.
+            // 8. Unrelated record in the zone.
             guard.cf_records.insert(
                 "keep-other".into(),
-                ("other.latitudes.tools".into(), challenge('f'), old),
+                MockRecord {
+                    name: "other.latitudes.tools".into(),
+                    content: challenge('f'),
+                    created_on: old,
+                    comment: ours,
+                },
             );
         }
         let addr = start_mock(state.clone()).await;
@@ -1482,7 +1837,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(swept, 2);
+        assert_eq!(swept, 1);
 
         let guard = state.lock().unwrap();
         let mut remaining: Vec<&String> = guard.cf_records.keys().collect();
@@ -1490,11 +1845,14 @@ mod tests {
         assert_eq!(
             remaining,
             [
+                "keep-apex",
                 "keep-boundary",
                 "keep-inflight",
                 "keep-other",
+                "keep-other-owner",
                 "keep-recent",
                 "keep-spf",
+                "keep-unowned-no-comment",
             ]
         );
     }
