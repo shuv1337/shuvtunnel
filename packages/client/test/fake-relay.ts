@@ -1,4 +1,5 @@
 import "reflect-metadata";
+import * as Net from "node:net";
 import { Duplex } from "node:stream";
 import * as Tls from "node:tls";
 import type { ServerWebSocket } from "bun";
@@ -74,7 +75,7 @@ export class RelaySession {
   ) {}
 
   /** Opens a public connection and returns its plaintext side for a TLS client. */
-  open(conn: number, sni: string): Duplex {
+  open(conn: number, sni: string, peer = "203.0.113.9"): Duplex {
     const socket = this.socket;
     const publicSide = new Duplex({
       read() {},
@@ -88,13 +89,13 @@ export class RelaySession {
       },
     });
     this.pipes.set(conn, publicSide);
-    socket.send(JSON.stringify({ type: "open", conn, peer: "203.0.113.9", sni, alpn: "" }));
+    socket.send(JSON.stringify({ type: "open", conn, peer, sni, alpn: "" }));
     return publicSide;
   }
 
   /** Opens a public TLS connection to a route. */
-  connectTls(conn: number, sni: string, ca: string): Promise<Tls.TLSSocket> {
-    const socket = Tls.connect({ socket: this.open(conn, sni), servername: sni, ca });
+  connectTls(conn: number, sni: string, ca: string, peer?: string): Promise<Tls.TLSSocket> {
+    const socket = Tls.connect({ socket: this.open(conn, sni, peer), servername: sni, ca });
     return new Promise((resolve, reject) => {
       socket.once("secureConnect", () => resolve(socket));
       socket.once("error", reject);
@@ -138,8 +139,18 @@ export interface FakeRelay {
   readonly url: URL;
   readonly next: () => Promise<RelaySession>;
   attachError: string | undefined;
+  /** Accept the WebSocket but never answer `attach`. */
+  silent: boolean;
+  /** Never answer certificate requests. */
+  hangCertificate: boolean;
+  /** Certificate states the API reports first, one per GET, before the ready certificate. */
+  readonly states: Array<Record<string, unknown>>;
   /** The certificate the API reports; defaults to the identity's. */
   served: { certificate: string; chain: string } | undefined;
+  /** Bridge WebSockets opened and closed so far. */
+  readonly sockets: { opened: number; closed: number };
+  /** Requests to the certificate endpoint, as `METHOD`. */
+  readonly certificateRequests: string[];
   readonly stop: () => void;
 }
 
@@ -150,7 +161,12 @@ export function fakeRelay(identity: { certificate: string; chain: string }): Fak
   const relay: FakeRelay = {
     url: new URL("http://127.0.0.1"),
     attachError: undefined,
+    silent: false,
+    hangCertificate: false,
+    states: [],
     served: undefined,
+    sockets: { opened: 0, closed: 0 },
+    certificateRequests: [],
     next: () => {
       const session = sessions.shift();
       if (session) return Promise.resolve(session);
@@ -164,6 +180,11 @@ export function fakeRelay(identity: { certificate: string; chain: string }): Fak
     fetch(request, server) {
       const url = new URL(request.url);
       if (url.pathname === "/api/tunnel/demo/certificate") {
+        relay.certificateRequests.push(request.method);
+        if (relay.hangCertificate) return new Promise<Response>(() => undefined);
+        if (request.method === "POST") return Response.json({ id: "cert", state: { type: "issuing" } }, { status: 202 });
+        const state = relay.states.shift();
+        if (state) return Response.json({ id: "cert", state });
         return Response.json({
           id: "cert",
           state: {
@@ -184,8 +205,15 @@ export function fakeRelay(identity: { certificate: string; chain: string }): Fak
       return new Response("not found", { status: 404 });
     },
     websocket: {
+      open() {
+        relay.sockets.opened++;
+      },
+      close() {
+        relay.sockets.closed++;
+      },
       message(socket, message) {
         if (socket.data.session) return socket.data.session.onMessage(message);
+        if (relay.silent) return;
         const attach = JSON.parse(String(message)) as { token: string; routes: string[]; client: unknown };
         if (attach.token !== TOKEN || relay.attachError) {
           socket.send(JSON.stringify({ type: "attach_error", code: relay.attachError ?? "bad_token" }));
@@ -224,6 +252,42 @@ export function echoServer(): { readonly target: string; readonly stop: () => vo
     },
   });
   return { target: `127.0.0.1:${server.port}`, stop: () => server.stop(true) };
+}
+
+/** A target that records what its first connection sends. */
+export async function recordingServer(): Promise<{
+  readonly target: string;
+  /** Resolves once the target has received at least `bytes` bytes. */
+  readonly received: (bytes: number) => Promise<Buffer>;
+  /** Everything received so far. */
+  readonly data: () => Buffer;
+  readonly stop: () => void;
+}> {
+  const chunks: Buffer[] = [];
+  let wanted: { bytes: number; resolve: (data: Buffer) => void } | undefined;
+  const check = () => {
+    const data = Buffer.concat(chunks);
+    if (wanted && data.length >= wanted.bytes) wanted.resolve(data);
+  };
+  const server = Net.createServer((socket) => {
+    socket.on("data", (chunk: Buffer) => {
+      chunks.push(chunk);
+      check();
+    });
+    socket.on("error", () => undefined);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as Net.AddressInfo;
+  return {
+    target: `127.0.0.1:${port}`,
+    received: (bytes) =>
+      new Promise((resolve) => {
+        wanted = { bytes, resolve };
+        check();
+      }),
+    data: () => Buffer.concat(chunks),
+    stop: () => server.close(),
+  };
 }
 
 if (import.meta.main) {

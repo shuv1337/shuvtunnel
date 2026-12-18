@@ -1,10 +1,13 @@
-import { Cause, Effect, Layer, Queue, ServiceMap, Stream } from "effect";
+import { Cause, Effect, Layer, Queue, Context, Stream } from "effect";
+import { HttpClientError } from "effect/http";
+import { ApiRetry } from "@shuvtunnel/protocol/api-retry";
 import { CSR } from "@shuvtunnel/protocol/csr";
 import { Tunnel } from "@shuvtunnel/protocol/tunnel";
 import { ShuvTunnelApiClient } from "./api.js";
 import { certificateRequest } from "./csr.js";
 import { ShuvTunnelClientError } from "./errors.js";
-import { ShuvTunnelStorage, type ShuvTunnelStorage as Storage } from "./storage.js";
+import * as ShuvTunnelStorage from "./storage.js";
+import type { ShuvTunnelStorage as Storage } from "./storage.js";
 import type {
   ShuvTunnelClientEvent,
   ShuvTunnelConnection,
@@ -12,13 +15,48 @@ import type {
   ShuvTunnelIdentity,
   ShuvTunnelPendingIdentity,
   ShuvTunnelProfileOptions,
+  ShuvTunnelProgressOptions,
   ShuvTunnelProvisionStage,
 } from "./types.js";
-import { Tunnel as RunningTunnel, validateRoutes } from "./tunnel.js";
+import { makeTransport } from "./proxy.js";
+import { ShuvTunnelAttachError, Tunnel as RunningTunnel, validateRoutes } from "./tunnel.js";
 
 const profileName = (options?: ShuvTunnelProfileOptions) => options?.profile ?? "default";
-const clientError = (message: string, cause: unknown) =>
-  new ShuvTunnelClientError({ message, cause });
+/** What went wrong with an API call: the HTTP status (and what Cloudflare means by it), the API's error, or the network failure. */
+export const describeApiError = (cause: unknown): string | undefined => {
+  if (HttpClientError.isHttpClientError(cause)) {
+    const response = cause.response;
+    if (!response) return cause.message;
+    const message = ApiRetry.statusMessage(response.status, "");
+    return message.startsWith("HTTP ") ? message : `${message} (HTTP ${response.status})`;
+  }
+  if (typeof cause === "object" && cause !== null) {
+    const { _tag, message } = cause as { _tag?: unknown; message?: unknown };
+    if (typeof _tag === "string" && typeof message === "string") return `${_tag}: ${message}`;
+  }
+  return cause instanceof Error ? cause.message : undefined;
+};
+
+const clientError = (message: string, cause: unknown) => {
+  const detail = describeApiError(cause);
+  return new ShuvTunnelClientError({ message: detail ? `${message}: ${detail}` : message, cause });
+};
+
+/** A failure of the running tunnel, carrying the bridge's attach error code when there is one. */
+const tunnelError = (message: string, cause: unknown) => {
+  const detail = describeApiError(cause);
+  return new ShuvTunnelClientError({
+    message: detail ? `${message}: ${detail}` : message,
+    ...(cause instanceof ShuvTunnelAttachError ? { code: cause.code } : {}),
+    cause,
+  });
+};
+
+/** A failure that may pass on its own: the API unreachable, rate limited, or failing on the server side. */
+const isTransient = (cause: unknown) =>
+  HttpClientError.isHttpClientError(cause) &&
+  (cause.reason._tag === "TransportError" ||
+    (cause.response !== undefined && ApiRetry.retryableStatus(cause.response.status, "idempotent")));
 
 const privateKeyPem = (buffer: ArrayBuffer): string => {
   const bytes = new Uint8Array(buffer);
@@ -29,21 +67,39 @@ const privateKeyPem = (buffer: ArrayBuffer): string => {
 };
 
 export interface ShuvTunnelClientOptions {
+  /** The API to use; defaults to `SHUVTUNNEL_API`, then `https://shuv.zip`. */
   readonly api?: URL | string;
   readonly storage?: Storage;
+  /**
+   * An `http://` or `https://` proxy URL (credentials as userinfo) for the API
+   * and the bridge, instead of the one `HTTPS_PROXY`, `HTTP_PROXY`,
+   * `ALL_PROXY` and `NO_PROXY` select. On Node it needs the `undici` package.
+   * `layer` throws a `ShuvTunnelClientError` when the proxy cannot be used.
+   */
+  readonly proxy?: string;
 }
 
-export class ShuvTunnelClient extends ServiceMap.Service<
+const transportFor = (proxy: string | undefined) => {
+  try {
+    return makeTransport(proxy);
+  } catch (cause) {
+    throw new ShuvTunnelClientError({ message: cause instanceof Error ? cause.message : String(cause), cause });
+  }
+};
+
+export class ShuvTunnelClient extends Context.Service<
   ShuvTunnelClient,
   ShuvTunnelEffectClient
 >()("@shuvtunnel/client/ShuvTunnelClient") {
   static layer(options: ShuvTunnelClientOptions = {}) {
     const storage = options.storage ?? ShuvTunnelStorage.xdg();
+    const transport = transportFor(options.proxy);
+    const apiOption = options.api ?? (process.env.SHUVTUNNEL_API || "https://shuv.zip");
     return Layer.effect(
       ShuvTunnelClient,
       Effect.gen(function* () {
         const api = yield* ShuvTunnelApiClient;
-        const apiUrl = new URL(options.api ?? "https://shuv.zip");
+        const apiUrl = new URL(apiOption);
 
         const get = Effect.fn("ShuvTunnelClient.tunnel.get")(function* (
           input?: ShuvTunnelProfileOptions,
@@ -56,10 +112,10 @@ export class ShuvTunnelClient extends ServiceMap.Service<
           readonly pending: ShuvTunnelPendingIdentity;
           readonly onProgress?: (stage: ShuvTunnelProvisionStage) => void;
         }) {
-          const authorized = yield* api.authorized(Tunnel.Token.makeUnsafe(options.pending.token));
+          const authorized = yield* api.authorized(Tunnel.Token.make(options.pending.token));
           yield* Effect.sync(() => options.onProgress?.("requesting-certificate"));
           yield* authorized.tunnel["tunnel.bindCertificate"]({
-            params: { id: Tunnel.ID.makeUnsafe(options.pending.id) },
+            params: { id: Tunnel.ID.make(options.pending.id) },
             payload: { csr: options.pending.csr as CSR.Raw },
           }).pipe(
             // A resumed provision may already have an issuance in flight.
@@ -71,7 +127,7 @@ export class ShuvTunnelClient extends ServiceMap.Service<
             while (true) {
               yield* Effect.sync(() => options.onProgress?.("waiting-certificate"));
               const value = yield* authorized.tunnel["tunnel.getCertificate"]({
-                params: { id: Tunnel.ID.makeUnsafe(options.pending.id) },
+                params: { id: Tunnel.ID.make(options.pending.id) },
               }).pipe(
                 Effect.mapError((cause) => clientError("Failed to read certificate", cause)),
               );
@@ -172,16 +228,28 @@ export class ShuvTunnelClient extends ServiceMap.Service<
         });
 
         const ensure = Effect.fn("ShuvTunnelClient.tunnel.ensure")(function* (
-          input?: ShuvTunnelProfileOptions,
+          input?: ShuvTunnelProfileOptions & ShuvTunnelProgressOptions,
         ) {
           const existing = yield* get(input);
           if (!existing) return yield* create(input);
-          const authorized = yield* api.authorized(Tunnel.Token.makeUnsafe(existing.token));
+          const progress = (stage: ShuvTunnelProvisionStage) => Effect.sync(() => input?.onProgress?.(stage));
+          yield* progress("checking-certificate");
+          const authorized = yield* api.authorized(Tunnel.Token.make(existing.token));
           const certificate = yield* authorized.tunnel["tunnel.getCertificate"]({
-            params: { id: Tunnel.ID.makeUnsafe(existing.id) },
+            params: { id: Tunnel.ID.make(existing.id) },
           }).pipe(
+            // The API is unreachable even after retries: a certificate that has not expired still serves, and a
+            // running tunnel checks for a renewed one itself.
+            Effect.catchIf(
+              (cause) => isTransient(cause) && existing.certificateExpiry.getTime() > Date.now(),
+              () => Effect.succeed(undefined),
+            ),
             Effect.mapError((cause) => clientError("Failed to read certificate", cause)),
           );
+          if (!certificate) {
+            yield* progress("ready");
+            return existing;
+          }
           const state = certificate.state;
           // The server renewed the certificate while this machine was offline.
           if (state.type === "ready" && state.certificate !== existing.certificate) {
@@ -191,15 +259,21 @@ export class ShuvTunnelClient extends ServiceMap.Service<
               chain: state.chain,
               certificateExpiry: new Date(state.expiry),
             };
+            yield* progress("saving-identity");
             yield* storage.save(profileName(input), renewed);
+            yield* progress("ready");
             return renewed;
           }
-          if (state.type !== "failed") return existing;
+          if (state.type !== "failed") {
+            yield* progress("ready");
+            return existing;
+          }
           return yield* provision({
             profile: profileName(input),
-            id: Tunnel.ID.makeUnsafe(existing.id),
+            id: Tunnel.ID.make(existing.id),
             hostname: existing.hostname,
-            token: Tunnel.Token.makeUnsafe(existing.token),
+            token: Tunnel.Token.make(existing.token),
+            onProgress: input?.onProgress,
           });
         });
 
@@ -235,9 +309,9 @@ export class ShuvTunnelClient extends ServiceMap.Service<
               const profile = profileName(input);
               const identity = yield* storage.load(profile);
               if (!identity) return;
-              const authorized = yield* api.authorized(Tunnel.Token.makeUnsafe(identity.token));
+              const authorized = yield* api.authorized(Tunnel.Token.make(identity.token));
               yield* authorized.tunnel["tunnel.remove"]({
-                params: { id: Tunnel.ID.makeUnsafe(identity.id) },
+                params: { id: Tunnel.ID.make(identity.id) },
               }).pipe(
                 Effect.mapError((cause) => clientError("Failed to remove tunnel", cause)),
               );
@@ -248,7 +322,7 @@ export class ShuvTunnelClient extends ServiceMap.Service<
                 try: () => validateRoutes(input.routes),
                 catch: (cause) => clientError(cause instanceof Error ? cause.message : "Invalid routes", cause),
               });
-              const identity = yield* ensure(input);
+              const identity = yield* ensure({ profile: input.profile });
               const events = yield* Queue.unbounded<ShuvTunnelClientEvent, Cause.Done>();
               const tunnel = yield* Effect.acquireRelease(
                 Effect.sync(() =>
@@ -256,7 +330,10 @@ export class ShuvTunnelClient extends ServiceMap.Service<
                     api: apiUrl,
                     identity,
                     routes: input.routes,
+                    onRouteConflict: input.onRouteConflict,
+                    transport,
                     onEvent: (event) => {
+                      input.onEvent?.(event);
                       Queue.offerUnsafe(events, event);
                       if (event.type === "stopped") Queue.endUnsafe(events);
                     },
@@ -270,12 +347,16 @@ export class ShuvTunnelClient extends ServiceMap.Service<
               );
               yield* Effect.tryPromise({
                 try: () => tunnel.ready,
-                catch: (cause) => clientError("Failed to connect tunnel", cause),
-              });
+                catch: (cause) => tunnelError("Failed to connect tunnel", cause),
+              }).pipe(
+                // Stop attaching now rather than when the caller's scope closes.
+                Effect.onInterrupt(() => Effect.promise(() => tunnel.close())),
+              );
               return {
                 tunnel: identity,
                 events: Stream.fromQueue(events),
                 status: Effect.sync(() => tunnel.getStatus()),
+                urls: Effect.sync(() => tunnel.getUrls()),
                 setRoutes: (routes) =>
                   Effect.try({
                     try: () => tunnel.setRoutes(routes),
@@ -284,7 +365,7 @@ export class ShuvTunnelClient extends ServiceMap.Service<
                   }),
                 closed: Effect.tryPromise({
                   try: () => tunnel.closed,
-                  catch: (cause) => clientError("Tunnel stopped", cause),
+                  catch: (cause) => tunnelError("Tunnel stopped", cause),
                 }),
                 close: Effect.promise(() => tunnel.close()),
               } satisfies ShuvTunnelConnection;
@@ -294,7 +375,12 @@ export class ShuvTunnelClient extends ServiceMap.Service<
         return client;
       }),
     ).pipe(
-      Layer.provide(ShuvTunnelApiClient.layer({ api: options.api ?? "https://shuv.zip" })),
+      Layer.provide(
+        ShuvTunnelApiClient.layer({
+          api: apiOption,
+          ...(transport.fetch ? { fetch: transport.fetch } : {}),
+        }),
+      ),
     );
   }
 }

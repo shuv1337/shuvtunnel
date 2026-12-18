@@ -12,10 +12,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 use crate::control::{self, Command, DaemonStatus, Request, Response};
+use crate::private;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub async fn request(profile: &str, command: Command) -> Result<Response> {
+    control::runtime_dir()?;
     let socket = control::paths(profile).socket;
     let exchange = async {
         let mut stream = UnixStream::connect(&socket).await?;
@@ -42,24 +44,15 @@ pub async fn status(profile: &str) -> Option<DaemonStatus> {
 
 /// Starts the service in the background unless it is already running.
 /// Returns whether it was started.
-async fn ensure_running(profile: &str, api: Option<&str>) -> Result<bool> {
+async fn ensure_running(profile: &str, args: &[String]) -> Result<bool> {
     if status(profile).await.is_some() {
         return Ok(false);
     }
     let paths = control::paths(profile);
-    let log_dir = paths.log.parent().expect("log has a parent");
-    fs::create_dir_all(log_dir).with_context(|| format!("creating {}", log_dir.display()))?;
-    let log = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&paths.log)
-        .with_context(|| format!("opening {}", paths.log.display()))?;
+    let log = open_log(&paths.log)?;
 
     let mut command = Process::new(std::env::current_exe()?);
-    command.args(["--profile", profile]);
-    if let Some(api) = api {
-        command.args(["--api", api]);
-    }
+    command.args(["--profile", profile]).args(args);
     command
         .arg("serve")
         .env("SHUVTUNNEL_DAEMON", "1")
@@ -69,6 +62,14 @@ async fn ensure_running(profile: &str, api: Option<&str>) -> Result<bool> {
         .process_group(0);
     command.spawn().context("starting background service")?;
     wait_until_running(profile).await.map(|()| true)
+}
+
+/// Creates the service log readable only by the current user, so the file a
+/// service manager appends to is never created world-readable.
+fn open_log(log: &std::path::Path) -> Result<fs::File> {
+    let dir = log.parent().expect("log has a parent");
+    private::create_dir(dir).with_context(|| format!("creating {}", dir.display()))?;
+    private::open_append(log).with_context(|| format!("opening {}", log.display()))
 }
 
 async fn wait_until_running(profile: &str) -> Result<()> {
@@ -87,9 +88,10 @@ async fn wait_until_running(profile: &str) -> Result<()> {
 /// Starts the service and registers it with the OS (systemd on Linux, launchd
 /// on macOS) so it starts at login. Where neither is available it runs as a
 /// plain background process until the next reboot.
-pub async fn up(profile: &str, api: Option<&str>) -> Result<()> {
+pub async fn up(profile: &str, args: &[String]) -> Result<()> {
+    control::runtime_dir()?;
     if !platform::supported() {
-        if !ensure_running(profile, api).await? {
+        if !ensure_running(profile, args).await? {
             request(profile, Command::Reload).await?;
         }
         return Ok(());
@@ -100,7 +102,7 @@ pub async fn up(profile: &str, api: Option<&str>) -> Result<()> {
     }
     // Replace a service started without OS registration.
     stop(profile).await?;
-    install(profile, api)?;
+    install(profile, args)?;
     wait_until_running(profile).await
 }
 
@@ -135,16 +137,14 @@ pub async fn stop(profile: &str) -> Result<bool> {
     bail!("background service did not stop")
 }
 
-fn install(profile: &str, api: Option<&str>) -> Result<PathBuf> {
+fn install(profile: &str, args: &[String]) -> Result<PathBuf> {
     let executable = std::env::current_exe()?;
     let mut arguments = vec![
         executable.display().to_string(),
         "--profile".into(),
         profile.into(),
     ];
-    if let Some(api) = api {
-        arguments.extend(["--api".into(), api.into()]);
-    }
+    arguments.extend(args.iter().cloned());
     arguments.push("serve".into());
     platform::install(profile, &arguments)
 }
@@ -218,7 +218,7 @@ mod platform {
     pub fn install(profile: &str, arguments: &[String]) -> Result<PathBuf> {
         let path = unit_path(profile);
         let log = control::paths(profile).log;
-        fs::create_dir_all(log.parent().expect("log has a parent"))?;
+        open_log(&log)?;
         let exec: Vec<String> = arguments.iter().map(|argument| quote(argument)).collect();
         let unit = format!(
             "[Unit]\n\
@@ -230,6 +230,7 @@ mod platform {
              ExecStart={}\n\
              Restart=on-failure\n\
              RestartSec=5\n\
+             UMask=0077\n\
              StandardOutput=append:{log}\n\
              StandardError=append:{log}\n\
              \n\
@@ -307,7 +308,7 @@ mod platform {
     pub fn install(profile: &str, arguments: &[String]) -> Result<PathBuf> {
         let path = plist_path(profile);
         let log = control::paths(profile).log;
-        fs::create_dir_all(log.parent().expect("log has a parent"))?;
+        open_log(&log)?;
         let arguments: String = arguments
             .iter()
             .map(|argument| format!("    <string>{}</string>\n", escape(argument)))
@@ -328,6 +329,8 @@ mod platform {
     <key>SHUVTUNNEL_DAEMON</key>
     <string>1</string>
   </dict>
+  <key>Umask</key>
+  <integer>63</integer>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>

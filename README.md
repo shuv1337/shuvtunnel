@@ -1,17 +1,11 @@
 # ShuvTunnel
 
-ShuvTunnel is a blind TLS tunnel hosted on Cloudflare. Each client receives a
-unique `<id>.shuv.zip` hostname and terminates TLS locally, so neither
-Cloudflare Workers nor the relay stores the certificate private key or sees
-HTTP plaintext.
+ShuvTunnel is a blind TLS tunnel. Each client receives a unique
+`<id>.shuv.zip` hostname (or `<id>.<domain>` on self-hosted servers) and terminates TLS locally, so the server never
+holds the certificate private key or sees HTTP plaintext.
 
 This is a maintained fork of [anomalyco/opentunnel](https://github.com/anomalyco/opentunnel).
 See [FORK.md](FORK.md) for the identity contract, attribution, and release setup.
-
-> [!NOTE]
-> We are waiting on the private beta of Cloudflare Spectrum + TCP Workers for
-> this to run fully on Cloudflare. Until then, inbound TCP is temporarily
-> handled by the temporary TCP relay in `packages/server/relay`.
 
 ## Installation
 
@@ -31,36 +25,79 @@ cargo install shuvtunnel-cli
 The pipeline attaches prebuilt binaries for Linux and macOS (x64 and arm64) to each
 [GitHub release](https://github.com/shuv1337/shuvtunnel/releases).
 
-Then route a subdomain to a local port. This creates the tunnel on first use
-and starts the background service:
+Then route a local port. This creates the tunnel on first use, starts the
+background service, and prints the route's URL:
 
 ```bash
-shuvtunnel route add api 3000
+shuvtunnel route add 3000
+# Added route 21992cc9713e5fc5 → 127.0.0.1:3000
+# https://21992cc9713e5fc5.<id>.shuv.zip
 ```
+
+Routes get a random 16-character name by default. Route names never appear in
+public certificate logs, so the URL can't be guessed, but anyone you share it
+with can reach the service: it is not authentication. Pass `--name api` for a
+readable name instead.
+
+To let the application see each visitor's address, pass `--proxy-protocol v1`
+or `--proxy-protocol v2`: the client then sends a PROXY protocol header with
+the visitor's address before each connection's data. Enable it only if the
+application expects that header; see
+[docs/trust-boundary.md](docs/trust-boundary.md#proxy-protocol).
 
 See [packages/cli](packages/cli) for the full command reference.
 
+## Corporate proxies / custom CAs
+
+Behind a TLS-inspecting proxy (Zscaler, Netskope, Cato, …), the CLI trusts the
+proxy's CA when it is installed in the OS trust store; nothing to configure.
+`SSL_CERT_FILE` and `SSL_CERT_DIR` are honored. To trust a specific CA instead,
+pass `--ca-cert <path>` or set `SHUVTUNNEL_CA_CERT` to a PEM file with one or
+more certificates. This only concerns the connection to `shuv.zip`;
+visitor traffic is still decrypted only on your machine. An HTTP proxy in
+`HTTPS_PROXY` (or `ALL_PROXY`, minus `NO_PROXY`) carries both the API calls
+and the bridge. See
+[packages/cli](packages/cli#corporate-proxies--custom-cas) and, for the SDK,
+[packages/client](packages/client#corporate-proxies--custom-cas).
+
+## Self-hosted servers
+
+Set `SHUVTUNNEL_API` to your server's URL to point the CLI and every app
+built on the SDK at it (an explicit `api` option in the SDK still wins).
+To run the server yourself, see [docs/server.md](docs/server.md#self-hosting).
+
 ## Architecture
 
-- Spectrum accepts public TCP 443 with TLS termination disabled.
-- The Worker's `connect(socket)` handler reads only ClientHello metadata and
-  routes by SNI.
-- One Durable Object per tunnel owns durable metadata, the authenticated bridge
-  WebSocket, and active TCP channels.
-- A Cloudflare Workflow issues certificates with ZeroSSL using DNS-01.
+The hosted service is one Rust binary, `crates/shuvtunnel-server`
+([docs/server.md](docs/server.md)):
+
+- It accepts public TCP on 443 and reads only the TLS ClientHello. A tunnel
+  hostname (`<id>.shuv.zip` or `<route>.<id>.shuv.zip`) is carried,
+  still encrypted, over the tunnel's bridge WebSocket to the client that
+  claimed the route.
+- `shuv.zip` itself is terminated with the server's own certificate and
+  serves the HTTP API, the bridge WebSocket, and the website.
+- Tunnel records, certificate state, and durable issuance jobs live in MySQL 8.
+- Certificates come from ZeroSSL over ACME with DNS-01 challenges in the
+  Cloudflare-hosted zone (or another ACME CA / DNS hook on self-hosted servers),
+  and renew 30 days before expiry.
 - The local client owns the certificate private key, terminates TLS, and
-  forwards decrypted traffic to the local application.
+  forwards decrypted traffic to the local application unchanged. The
+  application sees a loopback peer and the visitor's own headers, so it must
+  not treat tunneled requests as local; see
+  [docs/trust-boundary.md](docs/trust-boundary.md). A route can opt in to a
+  PROXY protocol header carrying the visitor's address.
 
 There are two client implementations that share one protocol:
 
 | Path | What it is |
 | --- | --- |
-| `crates/shuvtunnel` | Rust client library and wire types; crates.io package name `shuvtunnel` |
+| `crates/shuvtunnel` | Rust client library and wire types, published as `shuvtunnel` on crates.io |
 | `crates/shuvtunnel-cli` | The `shuvtunnel` CLI and per-profile background service |
-| `packages/client` | Pure TypeScript SDK for Bun (`@shuvtunnel/client`) |
+| `crates/shuvtunnel-server` | The hosted/self-hosted relay service: SNI routing, bridges, API, certificates (not published) |
+| `packages/client` | TypeScript SDK (`@shuvtunnel/client`), compiled to JavaScript for Bun, Node, and Deno |
 | `packages/protocol` | TypeScript schemas, bridge framing, and the HTTP API contract |
-| `packages/server` | The Worker's code: API, Durable Objects, certificate Workflow, and the TCP relay |
-| `packages/website` | The landing page, served as the Worker's static assets |
+| `packages/website` | The landing page, built with Vite and served by the server |
 | `packages/cli` | npm launcher and publish script for the Rust CLI |
 
 The wire protocol and on-disk layout are specified in
@@ -68,66 +105,44 @@ The wire protocol and on-disk layout are specified in
 shared vectors in `spec/vectors`, so a change to the protocol must update the
 spec, the vectors, and both clients.
 
-## Configuration
+## Deployment
 
-Everything hosted is one Cloudflare Worker, described by `cloudflare.config.ts`
-at the repository root: the API under `/api/*`, and the website (the Vite build
-of `packages/website`, with `index.html` at the root) as static assets for
-everything else. Every deployment has a mode: `--mode production` uses the
-protected Worker and Workflow names in FORK.md on shuv.zip, while any
-other mode (`--mode dev`) is a separate Worker, with its own Durable Objects
-and Workflow, on workers.dev. Anything that differs between stages switches on
-the mode in that file. The config loads with Node 22.18 or later, not Bun.
-
-```bash
-bun run ready                      # types, TypeScript checks, and the Worker build
-bun run deploy --mode production   # deploy that build (cf deploy --prebuilt)
-```
-
-`vite build` builds production by default; build another stage with
-`bunx vite build --mode dev`, then `bun run deploy --mode dev`. CI deploys
-production on relevant changes to `master` only when `SHUVTUNNEL_DEPLOY_WEBSITE=true`
-in this fork. That opt-in now enables the combined API and website deployment.
-The deploy script selects Cloudflare account `771240435fb4f1407f2b4669085dc79d`.
-
-The Worker needs these secrets in each mode. They persist across deploys; set
-them once with `bun run deploy --mode <mode> --secrets-file secrets.json`:
-`ACME_EAB_KID`, `ACME_EAB_HMAC_KEY`, `ACME_ACCOUNT_KEY_JWK`,
-`CLOUDFLARE_API_TOKEN` and `RELAY_TOKEN`. `ACME_ACCOUNT_KEY_JWK` is a one-time
-P-256 private JWK used as the stable ZeroSSL account identity; it does not need
-scheduled rotation. The Cloudflare API token only needs DNS edit access to the
-ShuvTunnel zone. `RELAY_TOKEN` must match the TCP relay's.
-
-Tenant TLS is never terminated in the Worker. `*.shuv.zip` resolves to a
-TCP relay host running `packages/server/relay/index.mjs`, which carries each
-connection over a WebSocket to `/api/relay`; the Worker's `connect(socket)`
-handler takes the same connections directly once Spectrum routes
-`*.shuv.zip:443` to it with TLS passthrough.
+`Dockerfile` builds `shuvtunnel-server` and the website into one image (or compile
+a static Linux binary directly with `cargo build --release --target x86_64-unknown-linux-musl -p shuvtunnel-server`).
+See [docs/server.md](docs/server.md) for runtime configuration and self-hosting.
 
 ## Development
 
 ```bash
 bun install
-cp .dev.vars.example .dev.vars   # fill in the secrets
-bun run dev
-```
-
-`bun run dev` runs the site and the Worker together on
-`http://127.0.0.1:4190`. With the current beta of `@cloudflare/vite-plugin`
-the local Worker runtime does not answer requests (`fetch failed`), so until it
-does, deploy a stage instead: `bunx vite build --mode dev && bun run deploy
---mode dev`. Point the CLI at it in a second terminal after
-starting a local HTTP application on port 4096:
-
-```bash
-export SHUVTUNNEL_API=http://127.0.0.1:4190
-bun run shuvtunnel route add api 4096
-```
-
-Useful commands:
-
-```bash
+bun run ready     # Fork boundary checks, TypeScript builds, and the website (dist/website)
 bun run test      # Rust and TypeScript tests
-bun run ready     # types, TypeScript checks, and the Worker build
-bun run deploy --mode production
 ```
+
+Run the server locally against MySQL 8 in Docker, with its insecure built-in
+test CA, serving the whole app on plain HTTP:
+
+```bash
+docker run -d --name st-mysql -e MYSQL_ROOT_PASSWORD=shuvtunnel -e MYSQL_DATABASE=shuvtunnel -p 3306:3306 mysql:8.0
+mkdir -p .local
+DATABASE_URL=mysql://root:shuvtunnel@127.0.0.1:3306/shuvtunnel \
+  ISSUER=local LOCAL_CA_FILE=.local/local-ca.pem SHUVTUNNEL_DOMAIN=localhost \
+  WEBSITE_DIR=dist/website TLS_LISTEN='[::]:8443' HTTP_LISTEN='[::]:8080' HTTP_MODE=serve \
+  cargo run -p shuvtunnel-server
+```
+
+The server tests use the same container: `TEST_DATABASE_URL=mysql://root:shuvtunnel@127.0.0.1:3306/shuvtunnel cargo test -p shuvtunnel-server`
+(without it they skip).
+
+`*.localhost` resolves to the loopback address on most systems, so tunnels are
+reachable at `https://<route>.<id>.localhost:8443` (trust
+`.local/local-ca.pem`). Point the CLI at it in a second terminal after starting
+a local HTTP application on port 4096:
+
+```bash
+export SHUVTUNNEL_API=http://localhost:8080
+bun run shuvtunnel route add 4096
+```
+
+`bun run dev` serves the website with hot reload on `http://127.0.0.1:4190`
+and proxies `/api` to that server.

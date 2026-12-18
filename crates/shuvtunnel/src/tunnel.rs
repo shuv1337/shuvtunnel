@@ -7,7 +7,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::protocol::bridge::{
     self, ClientInfo, ClientMessage, ConnId, ServerMessage, Transport, codes,
 };
-use crate::protocol::names::{parse_target, route_for_sni};
+use crate::protocol::names::route_for_sni;
+use crate::protocol::proxy;
+use crate::protocol::routes::Route;
 use futures_util::{SinkExt, StreamExt};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
@@ -28,17 +30,19 @@ use crate::identity::Identity;
 use crate::protocol::api::CertificateState;
 use crate::storage::Storage;
 
-/// Route name (`@` or a subdomain label) to `host:port` target.
-pub type Routes = BTreeMap<String, String>;
+/// Route name (`@` or a subdomain label) to its target and options.
+pub type Routes = BTreeMap<String, Route>;
 
 const MAX_CONNS: u32 = 256;
-/// Frames queued for the WebSocket before local sockets stop being read.
+/// Frames queued for the WebSocket before local sockets stop being read. Control messages from the bridge
+/// reader have their own queue, which never makes it wait.
 const OUTBOUND_QUEUE: usize = 256;
 /// Frames queued per public connection before the bridge reader waits.
 const INBOUND_QUEUE: usize = 64;
 const DUPLEX_BUFFER: usize = 64 * 1024;
-/// How long the bridge reader waits for a full connection before resetting it.
-const STALLED_CHANNEL_TIMEOUT: Duration = Duration::from_secs(30);
+/// The longest the bridge reader waits for a full connection before resetting it. While it waits it reads
+/// nothing, pings and pongs included, so this stays far below the server's write timeout (30 s).
+const STALLED_CHANNEL_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often to check for a renewed certificate: rarely while the current one
 /// is fresh, every minute once renewal is due (it completes within minutes).
 const CERTIFICATE_CHECK_FRESH: Duration = Duration::from_secs(12 * 60 * 60);
@@ -110,7 +114,15 @@ pub struct Tunnel {
     shutdown: watch::Sender<bool>,
     events: broadcast::Sender<Event>,
     status: watch::Receiver<Status>,
+    outcome: watch::Receiver<Outcome>,
     task: Option<JoinHandle<Result<()>>>,
+}
+
+/// How the first attach went.
+enum Outcome {
+    Pending,
+    Attached,
+    Failed(Error),
 }
 
 impl Tunnel {
@@ -122,13 +134,12 @@ impl Tunnel {
         routes: Routes,
         storage: Option<(Storage, String)>,
     ) -> Result<Self> {
-        for (name, target) in &routes {
-            validate_route(name, target)?;
-        }
+        validate_routes(&routes)?;
         let acceptor = Arc::new(RwLock::new(acceptor(&identity)?));
         let (routes_tx, routes_rx) = watch::channel(routes.clone());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (events, _) = broadcast::channel(1024);
+        let (outcome_tx, outcome_rx) = watch::channel(Outcome::Pending);
         let (status_tx, status_rx) = watch::channel(Status {
             state: State::Connecting,
             hostname: identity.hostname.clone(),
@@ -154,12 +165,14 @@ impl Tunnel {
             shutdown: shutdown_rx,
             events: events.clone(),
             status: status_tx,
+            outcome: outcome_tx,
         };
         Ok(Self {
             routes: routes_tx,
             shutdown: shutdown_tx,
             events,
             status: status_rx,
+            outcome: outcome_rx,
             task: Some(tokio::spawn(supervisor.run())),
         })
     }
@@ -167,9 +180,7 @@ impl Tunnel {
     /// Replaces the routes. Changing only targets applies to new connections
     /// immediately; adding or removing names re-attaches the bridge.
     pub fn set_routes(&self, routes: Routes) -> Result<()> {
-        for (name, target) in &routes {
-            validate_route(name, target)?;
-        }
+        validate_routes(&routes)?;
         self.routes.send_replace(routes);
         Ok(())
     }
@@ -184,6 +195,26 @@ impl Tunnel {
 
     pub fn status_watch(&self) -> watch::Receiver<Status> {
         self.status.clone()
+    }
+
+    /// Resolves once the bridge first attaches, so the public URLs work, or with
+    /// the fatal error (such as `Error::Attach("bad_token")`) that stopped the
+    /// tunnel before it did. Later disconnects do not affect it. Dropping the
+    /// future leaves the tunnel running.
+    pub fn ready(&self) -> impl Future<Output = Result<()>> + Send + 'static {
+        let mut outcome = self.outcome.clone();
+        async move {
+            let outcome = outcome
+                .wait_for(|outcome| !matches!(outcome, Outcome::Pending))
+                .await;
+            match outcome.as_deref() {
+                Ok(Outcome::Attached) => Ok(()),
+                Ok(Outcome::Failed(error)) => Err(copy_fatal(error)),
+                Ok(Outcome::Pending) | Err(_) => {
+                    Err(Error::Bridge("tunnel stopped before attaching".into()))
+                }
+            }
+        }
     }
 
     /// Waits until the tunnel stops on its own after a fatal error.
@@ -208,14 +239,18 @@ impl Drop for Tunnel {
     }
 }
 
-fn validate_route(name: &str, target: &str) -> Result<()> {
-    if !crate::protocol::names::is_valid_route(name) {
-        return Err(Error::Invalid(format!("invalid route name '{name}'")));
+/// A copy of the error that stopped a tunnel; only string-backed errors are fatal there.
+fn copy_fatal(error: &Error) -> Error {
+    match error {
+        Error::Attach(code) => Error::Attach(code.clone()),
+        Error::Invalid(message) => Error::Invalid(message.clone()),
+        error => Error::Bridge(error.to_string()),
     }
-    if parse_target(target).is_none() {
-        return Err(Error::Invalid(format!(
-            "invalid target '{target}' for route '{name}': use host:port"
-        )));
+}
+
+fn validate_routes(routes: &Routes) -> Result<()> {
+    for (name, route) in routes {
+        route.validate(name).map_err(Error::Invalid)?;
     }
     Ok(())
 }
@@ -244,6 +279,25 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or_default()
+}
+
+/// A failed bridge upgrade, with the HTTP status and what Cloudflare means by it.
+pub(crate) fn connect_error(error: tokio_tungstenite::tungstenite::Error) -> Error {
+    match error {
+        tokio_tungstenite::tungstenite::Error::Http(response) => {
+            let status = response.status().as_u16();
+            let body = response
+                .body()
+                .as_deref()
+                .map(String::from_utf8_lossy)
+                .unwrap_or_default();
+            Error::Bridge(format!(
+                "{} (HTTP {status})",
+                crate::protocol::api::status_message(status, &body)
+            ))
+        }
+        error => Error::Bridge(error.to_string()),
+    }
 }
 
 fn backoff(attempt: u32) -> Duration {
@@ -329,6 +383,21 @@ mod tests {
         assert!(super::renewal_due("2020-01-04T23:59:59.000Z"));
         assert!(super::renewal_due("not a date"));
     }
+
+    #[test]
+    fn connect_errors_name_the_status() {
+        let response = tokio_tungstenite::tungstenite::http::Response::builder()
+            .status(525)
+            .body(Some(b"<html>error code: 525</html>".to_vec()))
+            .unwrap();
+        let error = super::connect_error(tokio_tungstenite::tungstenite::Error::Http(Box::new(
+            response,
+        )));
+        assert_eq!(
+            error.to_string(),
+            "bridge error: Cloudflare 525: the SSL handshake with the server failed (HTTP 525)"
+        );
+    }
 }
 
 struct Supervisor {
@@ -339,6 +408,7 @@ struct Supervisor {
     shutdown: watch::Receiver<bool>,
     events: broadcast::Sender<Event>,
     status: watch::Sender<Status>,
+    outcome: watch::Sender<Outcome>,
 }
 
 enum SessionEnd {
@@ -413,6 +483,15 @@ impl Supervisor {
                 }
             }
         };
+        if let Err(error) = &result {
+            self.outcome.send_if_modified(|outcome| {
+                let first = matches!(outcome, Outcome::Pending);
+                if first {
+                    *outcome = Outcome::Failed(copy_fatal(error));
+                }
+                first
+            });
+        }
         let error = result.as_ref().err().map(ToString::to_string);
         self.status.send_modify(|status| {
             status.state = State::Stopped;
@@ -438,6 +517,8 @@ impl Supervisor {
                 Ok(Err(Error::Attach(code))) if codes::is_fatal_attach_error(&code) => {
                     return SessionEnd::Fatal(Error::Attach(code));
                 }
+                // The environment selects a proxy the bridge cannot use; retrying will not help.
+                Ok(Err(error @ Error::Invalid(_))) => return SessionEnd::Fatal(error),
                 Ok(Err(error)) => return SessionEnd::Retry { error: error.to_string(), attached: false },
                 Err(_) => return SessionEnd::Retry { error: "bridge attach timed out".into(), attached: false },
             },
@@ -456,6 +537,13 @@ impl Supervisor {
             status.last_error = None;
             status.connected_at = Some(now_ms());
         });
+        self.outcome.send_if_modified(|outcome| {
+            let first = matches!(outcome, Outcome::Pending);
+            if first {
+                *outcome = Outcome::Attached;
+            }
+            first
+        });
         self.emit(Event::Connected {
             session,
             routes: names.clone(),
@@ -463,8 +551,17 @@ impl Supervisor {
 
         let (mut sink, mut stream) = socket.split();
         let (outbound, mut outbound_rx) = mpsc::channel::<Message>(OUTBOUND_QUEUE);
+        // Control messages from the bridge reader: it must never wait for the data queue, or a server that stops
+        // reading for a while (backpressure from a slow visitor) would stop this client reading too.
+        let (controls, mut controls_rx) = mpsc::unbounded_channel::<Message>();
         let writer = tokio::spawn(async move {
-            while let Some(message) = outbound_rx.recv().await {
+            loop {
+                let message = tokio::select! {
+                    biased;
+                    Some(message) = controls_rx.recv() => message,
+                    Some(message) = outbound_rx.recv() => message,
+                    else => break,
+                };
                 if let Err(error) = sink.send(message).await {
                     return Err(error.to_string());
                 }
@@ -494,17 +591,8 @@ impl Supervisor {
                             let Some((conn, payload)) = bridge::decode_data_frame(&frame) else { continue };
                             let Some(channel) = channels.get(&conn) else { continue };
                             let payload = Inbound::Data(Bytes::copy_from_slice(payload));
-                            if tokio::time::timeout(STALLED_CHANNEL_TIMEOUT, channel.inbound.send(payload)).await.is_err() {
-                                // A local socket that stops reading would otherwise stall every
-                                // connection sharing this bridge.
-                                let channel = channels.remove(&conn).expect("channel exists");
-                                channel.abort.abort();
-                                let _ = outbound.send(control(&ClientMessage::Reset {
-                                    conn,
-                                    code: codes::UPSTREAM_IO_ERROR.into(),
-                                })).await;
-                                self.status.send_modify(|status| status.connections = channels.len());
-                                self.emit(Event::ConnectionClosed { conn, route: channel.route, error: Some("local connection stalled".into()) });
+                            if !deliver(&channel.inbound, payload).await {
+                                self.stalled(&mut channels, conn, &controls);
                             }
                         }
                         Message::Text(text) => {
@@ -522,26 +610,28 @@ impl Supervisor {
                                     let target = route.as_ref().and_then(|route| {
                                         targets.read().expect("targets lock").get(route).cloned()
                                     });
-                                    let (Some(route), Some(target)) = (route, target) else {
-                                        let _ = outbound.send(control(&ClientMessage::Reset {
+                                    let (Some(route), Some(Route { target, proxy_protocol })) = (route, target) else {
+                                        let _ = controls.send(control(&ClientMessage::Reset {
                                             conn,
                                             code: codes::UNKNOWN_ROUTE.into(),
-                                        })).await;
+                                        }));
                                         continue;
                                     };
                                     // max_conns is advertised on attach; refuse before starting another TLS channel.
                                     if channels.len() >= MAX_CONNS as usize {
-                                        let _ = outbound.send(control(&ClientMessage::Reset {
+                                        let _ = controls.send(control(&ClientMessage::Reset {
                                             conn,
                                             code: codes::TOO_MANY_CONNECTIONS.into(),
-                                        })).await;
+                                        }));
                                         continue;
                                     }
                                     let (inbound, inbound_rx) = mpsc::channel(INBOUND_QUEUE);
                                     let acceptor = self.acceptor.read().expect("acceptor lock").clone();
+                                    let preamble = proxy_protocol.map(|version| proxy::header(version, &peer, &sni));
                                     let abort = tasks.spawn(run_channel(
                                         conn,
                                         target,
+                                        preamble,
                                         acceptor,
                                         inbound_rx,
                                         outbound.clone(),
@@ -551,8 +641,10 @@ impl Supervisor {
                                     self.emit(Event::ConnectionOpened { conn, route, peer });
                                 }
                                 ServerMessage::End { conn } => {
-                                    if let Some(channel) = channels.get(&conn) {
-                                        let _ = channel.inbound.send(Inbound::End).await;
+                                    if let Some(channel) = channels.get(&conn)
+                                        && !deliver(&channel.inbound, Inbound::End).await
+                                    {
+                                        self.stalled(&mut channels, conn, &controls);
                                     }
                                 }
                                 ServerMessage::Reset { conn, code } => {
@@ -563,7 +655,7 @@ impl Supervisor {
                                     }
                                 }
                                 ServerMessage::Ping { time_sent } => {
-                                    let _ = outbound.send(control(&ClientMessage::Pong { time_sent })).await;
+                                    let _ = controls.send(control(&ClientMessage::Pong { time_sent }));
                                 }
                                 ServerMessage::Drain { reason } => break retry(format!("server draining: {reason}")),
                                 ServerMessage::Pong { .. }
@@ -589,7 +681,7 @@ impl Supervisor {
                     if last_received.elapsed() > idle_timeout {
                         break retry("bridge idle timeout".into());
                     }
-                    let _ = outbound.send(control(&ClientMessage::Ping { time_sent: now_ms() })).await;
+                    let _ = controls.send(control(&ClientMessage::Ping { time_sent: now_ms() }));
                 }
                 changed = self.routes.changed() => {
                     if changed.is_err() {
@@ -621,6 +713,31 @@ impl Supervisor {
         end
     }
 
+    /// Resets a connection whose local side stopped reading: it would otherwise stall every connection sharing
+    /// the bridge.
+    fn stalled(
+        &self,
+        channels: &mut HashMap<ConnId, Channel>,
+        conn: ConnId,
+        controls: &mpsc::UnboundedSender<Message>,
+    ) {
+        let Some(channel) = channels.remove(&conn) else {
+            return;
+        };
+        channel.abort.abort();
+        let _ = controls.send(control(&ClientMessage::Reset {
+            conn,
+            code: codes::UPSTREAM_IO_ERROR.into(),
+        }));
+        self.status
+            .send_modify(|status| status.connections = channels.len());
+        self.emit(Event::ConnectionClosed {
+            conn,
+            route: channel.route,
+            error: Some("local connection stalled".into()),
+        });
+    }
+
     async fn attach(&self, routes: &[String]) -> Result<(WebSocket, AttachedSession)> {
         let url = self.api.connect_url(&self.identity.id);
         let mut request = url
@@ -631,9 +748,12 @@ impl Supervisor {
             "sec-websocket-protocol",
             HeaderValue::from_static(bridge::WEBSOCKET_SUBPROTOCOL),
         );
-        let (mut socket, _) = tokio_tungstenite::connect_async(request)
-            .await
-            .map_err(|error| Error::Bridge(error.to_string()))?;
+        request.headers_mut().insert(
+            "user-agent",
+            HeaderValue::from_static(concat!("shuvtunnel/", env!("CARGO_PKG_VERSION"))),
+        );
+        let mut socket =
+            crate::tls::connect_websocket(request, self.api.trust(), self.api.proxies()).await?;
         socket
             .send(control(&ClientMessage::Attach {
                 token: self.identity.token.clone(),
@@ -674,6 +794,19 @@ impl Supervisor {
     }
 }
 
+/// Queues data or an end for a connection, waiting at most `STALLED_CHANNEL_TIMEOUT` while its queue is full.
+/// `false`: the local side stalled.
+async fn deliver(inbound: &mpsc::Sender<Inbound>, item: Inbound) -> bool {
+    match inbound.try_send(item) {
+        Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => true,
+        Err(mpsc::error::TrySendError::Full(item)) => {
+            tokio::time::timeout(STALLED_CHANNEL_TIMEOUT, inbound.send(item))
+                .await
+                .is_ok()
+        }
+    }
+}
+
 fn retry(error: String) -> SessionEnd {
     SessionEnd::Retry {
         error,
@@ -681,7 +814,7 @@ fn retry(error: String) -> SessionEnd {
     }
 }
 
-type WebSocket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+use crate::tls::WebSocket;
 
 struct AttachedSession {
     session: String,
@@ -704,10 +837,12 @@ fn control(message: &ClientMessage) -> Message {
     Message::text(serde_json::to_string(message).expect("control messages serialize"))
 }
 
-/// Terminates TLS for one public connection and forwards it to the target.
+/// Terminates TLS for one public connection and forwards it to the target,
+/// after writing `preamble` (a PROXY protocol header) when the route has one.
 async fn run_channel(
     conn: ConnId,
     target: String,
+    preamble: Option<Vec<u8>>,
     acceptor: TlsAcceptor,
     mut inbound: mpsc::Receiver<Inbound>,
     outbound: mpsc::Sender<Message>,
@@ -755,6 +890,12 @@ async fn run_channel(
             .await
             .map_err(ChannelError::Connect)?;
         upstream.set_nodelay(true).ok();
+        if let Some(preamble) = preamble {
+            upstream
+                .write_all(&preamble)
+                .await
+                .map_err(ChannelError::Io)?;
+        }
         tokio::io::copy_bidirectional(&mut tls, &mut upstream)
             .await
             .map_err(ChannelError::Io)?;
