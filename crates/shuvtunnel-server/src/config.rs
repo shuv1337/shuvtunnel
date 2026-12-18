@@ -106,6 +106,17 @@ pub struct Config {
     #[arg(long, env = "ACME_POLL_INTERVAL_MS", default_value_t = 5_000)]
     pub acme_poll_interval_ms: u64,
 
+    /// Follow `_acme-challenge.<host>` CNAME delegations via DoH before writing/deleting Cloudflare TXT records.
+    /// Fails closed when no CNAME exists (never falls back to writing `_acme-challenge.<host>` directly).
+    #[arg(long, env = "ACME_DNS_FOLLOW_CNAME", default_value_t = false)]
+    pub acme_dns_follow_cname: bool,
+
+    /// Optional delegated validation zone suffix (e.g. `acme.latitudes.tools`). When `ACME_DNS_FOLLOW_CNAME=true`,
+    /// resolved CNAME targets must equal or end with `.<ACME_DNS_SWEEP_SUFFIX>`. Also scopes the DNS sweeper to
+    /// TXT records matching this suffix.
+    #[arg(long, env = "ACME_DNS_SWEEP_SUFFIX")]
+    pub acme_dns_sweep_suffix: Option<String>,
+
     #[arg(long, env = "DNS_PROVIDER", value_enum, default_value = "cloudflare")]
     pub dns_provider: DnsKind,
 

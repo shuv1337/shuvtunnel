@@ -800,6 +800,9 @@ fn client(fake: SocketAddr) -> Acme {
         api: format!("http://{fake}/cf"),
         zone_id: "zone".into(),
         token: "token".into(),
+        follow_cname: false,
+        sweep_suffix: None,
+        doh_resolvers: shuvtunnel_server::dns::default_doh_resolvers(),
     };
     let config = AcmeConfig {
         directory: format!("http://{fake}/directory"),
@@ -1089,6 +1092,9 @@ async fn sweeps_leftover_challenge_records() {
         api: format!("http://{fake}/cf"),
         zone_id: "zone".into(),
         token: "token".into(),
+        follow_cname: false,
+        sweep_suffix: None,
+        doh_resolvers: shuvtunnel_server::dns::default_doh_resolvers(),
     };
     let value = |index: usize| format!("{index:0>43}");
     {
@@ -1246,6 +1252,9 @@ async fn issues_without_eab_on_non_zerossl_and_requires_eab_on_zerossl() {
         api: format!("http://{fake}/cf"),
         zone_id: "zone".into(),
         token: "token".into(),
+        follow_cname: false,
+        sweep_suffix: None,
+        doh_resolvers: shuvtunnel_server::dns::default_doh_resolvers(),
     };
     let eab_less = Acme::new(
         AcmeConfig {
