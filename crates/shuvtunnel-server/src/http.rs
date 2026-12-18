@@ -338,6 +338,30 @@ impl App {
             {
                 return self.upgrade(percent_decode(id), request).await;
             }
+            if let Some(id) = certificate_path(&path)
+                && (request.method() == Method::GET || request.method() == Method::HEAD)
+            {
+                let id = percent_decode(id);
+                let token = bearer(request.headers());
+                return match self
+                    .service
+                    .certificate_with_auth(&id, Auth::TunnelToken(&token))
+                    .await
+                {
+                    Ok(CertificateLookup::Ok(info)) => json_response(StatusCode::OK, &info),
+                    Ok(CertificateLookup::Unauthorized) => unauthorized(),
+                    Ok(CertificateLookup::NoCertificate) => ordered(
+                        StatusCode::NOT_FOUND,
+                        &[
+                            ("_tag", "CertificateNotFoundError".into()),
+                            ("tunnelID", id.clone().into()),
+                            ("message", "Certificate not found".into()),
+                        ],
+                    ),
+                    Ok(CertificateLookup::NotFound) => tunnel_not_found(&id),
+                    Err(error) => unavailable(error),
+                };
+            }
             return response(StatusCode::FORBIDDEN);
         }
         if path == "/health" {
@@ -741,6 +765,14 @@ fn connect_path(path: &str) -> Option<&str> {
     let id = path
         .strip_prefix("/api/tunnel/")?
         .strip_suffix("/connect")?;
+    (!id.is_empty() && !id.contains('/')).then_some(id)
+}
+
+/// The tunnel ID in `/api/tunnel/<id>/certificate` for lease-authenticated public cert renewal reads.
+fn certificate_path(path: &str) -> Option<&str> {
+    let id = path
+        .strip_prefix("/api/tunnel/")?
+        .strip_suffix("/certificate")?;
     (!id.is_empty() && !id.contains('/')).then_some(id)
 }
 

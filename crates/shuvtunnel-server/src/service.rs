@@ -950,6 +950,11 @@ impl Service {
         if !auth.matches(record) {
             return Ok(CertificateLookup::Unauthorized);
         }
+        if matches!(auth, Auth::TunnelToken(_))
+            && !record.lease_active(self.require_lease(), self.now())
+        {
+            return Ok(CertificateLookup::Unauthorized);
+        }
         Ok(match &record.certificate {
             Some(certificate) => CertificateLookup::Ok(certificate.clone()),
             None => CertificateLookup::NoCertificate,
